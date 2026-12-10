@@ -1,0 +1,72 @@
+name: release
+# A tag inventariosd/v* builds inventariosd for people who will not install Go, and attaches the programs to a release.
+on:
+  push:
+    tags: ['inventariosd/v*']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: inventariosd
+    env:
+      GOWORK: 'off'
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - run: go vet ./... && go test ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the release
+    defaults:
+      run:
+        working-directory: inventariosd
+    env:
+      GOWORK: 'off' # build against the library version required by inventariosd/go.mod
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build the programs
+        run: |
+          version=${GITHUB_REF_NAME#inventariosd/}
+          dist=$RUNNER_TEMP/dist work=$RUNNER_TEMP/work
+          mkdir -p "$dist" "$work"
+          for target in windows/amd64 darwin/arm64 darwin/amd64 linux/amd64; do
+            os=${target%/*} arch=${target#*/}
+            name=inventariosd-${os/darwin/macos}-$arch
+            if [ "$os" = windows ]; then
+              GOOS=$os GOARCH=$arch go build -trimpath -ldflags='-s -w' -o "$dist/$name.exe" .
+            else # an archive keeps the program runnable after a download
+              GOOS=$os GOARCH=$arch go build -trimpath -ldflags='-s -w' -o "$work/inventariosd" .
+              tar -C "$work" -czf "$dist/$name.tar.gz" inventariosd
+            fi
+            # Each program must say the tag's version: it is what its page and its MCP server show.
+            built=$dist/$name.exe
+            [ "$os" = windows ] || built=$work/inventariosd
+            go version -m "$built" | grep -qP "^\tmod\tgithub\.com/opengovpt/inventarios/inventariosd\t\Q$version\E\t" ||
+              { echo "$name does not say $version:"; go version -m "$built" | grep -P '^\tmod\t'; exit 1; }
+          done
+          (cd "$dist" && sha256sum inventariosd-* > SHA256SUMS && cat SHA256SUMS)
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#inventariosd/}
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "inventariosd $version" --notes "inventariosd for people who will not install Go: download the file for your computer and open it. [Which file, and what to expect on the first run](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#on-your-own-computer). \`SHA256SUMS\` lists each file's SHA-256." "$RUNNER_TEMP"/dist/*

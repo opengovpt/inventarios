@@ -1,0 +1,544 @@
+package inventarios
+
+import (
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// ReadXML parses an AT Comunicação de Inventários XML document (v1_02 or v2_01)
+// up to DefaultMaxBytes (64 MiB). It supports UTF-8 (with optional BOM),
+// Windows-1252, ISO-8859-1, and ISO-8859-15 declarations without external dependencies.
+func ReadXML(r io.Reader) (*StockFile, error) {
+	return ReadXMLMax(r, DefaultMaxBytes)
+}
+
+// ReadXMLMax parses an AT Comunicação de Inventários XML document with a custom byte cap.
+func ReadXMLMax(r io.Reader, maxBytes int64) (*StockFile, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformedXML, err)
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, ErrTooLarge
+	}
+	utf8Bytes, err := decodeXMLCharset(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	dec := xml.NewDecoder(bytes.NewReader(utf8Bytes))
+	dec.Strict = true
+	dec.Entity = map[string]string{} // disable custom entity expansion
+
+	var root xml.StartElement
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil, fmt.Errorf("%w: empty XML document", ErrMalformedXML)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid XML syntax", ErrMalformedXML)
+		}
+		switch t := tok.(type) {
+		case xml.ProcInst, xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return nil, fmt.Errorf("%w: unexpected text before root element", ErrMalformedXML)
+			}
+		case xml.Directive:
+			upper := strings.ToUpper(string(t))
+			if strings.Contains(upper, "DOCTYPE") || strings.Contains(upper, "ENTITY") {
+				return nil, fmt.Errorf("%w: DOCTYPE and ENTITY declarations are forbidden", ErrMalformedXML)
+			}
+		case xml.StartElement:
+			root = t
+			goto parsedRoot
+		}
+	}
+
+parsedRoot:
+	if root.Name.Local != "StockFile" {
+		return nil, fmt.Errorf("%w: root element must be StockFile", ErrMalformedXML)
+	}
+	expectedVer := ""
+	switch root.Name.Space {
+	case Namespace102:
+		expectedVer = Version102
+	case Namespace201:
+		expectedVer = Version201
+	default:
+		return nil, fmt.Errorf("%w: root namespace must be %s or %s", ErrMalformedXML, Namespace102, Namespace201)
+	}
+
+	sf := &StockFile{Stocks: []Stock{}}
+	seenHeader := false
+
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: unexpected end of StockFile", ErrMalformedXML)
+		}
+		switch t := tok.(type) {
+		case xml.EndElement:
+			goto afterRoot
+		case xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return nil, fmt.Errorf("%w: unexpected character data inside StockFile", ErrMalformedXML)
+			}
+		case xml.Directive, xml.ProcInst:
+			return nil, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside StockFile", ErrMalformedXML)
+		case xml.StartElement:
+			if t.Name.Space != root.Name.Space {
+				return nil, fmt.Errorf("%w: element namespace mismatch", ErrMalformedXML)
+			}
+			switch t.Name.Local {
+			case "StockHeader":
+				if seenHeader || len(sf.Stocks) > 0 {
+					return nil, fmt.Errorf("%w: StockHeader must appear exactly once before Stock elements", ErrMalformedXML)
+				}
+				hdr, err := decodeStockHeader(dec, root.Name.Space)
+				if err != nil {
+					return nil, err
+				}
+				sf.Header = hdr
+				seenHeader = true
+			case "Stock":
+				if !seenHeader {
+					return nil, fmt.Errorf("%w: StockHeader must precede Stock elements", ErrMalformedXML)
+				}
+				st, err := decodeStockItem(dec, root.Name.Space)
+				if err != nil {
+					return nil, err
+				}
+				sf.Stocks = append(sf.Stocks, st)
+			default:
+				return nil, fmt.Errorf("%w: unexpected element inside StockFile", ErrMalformedXML)
+			}
+		}
+	}
+
+afterRoot:
+	if !seenHeader {
+		return nil, fmt.Errorf("%w: missing StockHeader", ErrMalformedXML)
+	}
+	if sf.Header.FileVersion != "" && sf.Header.FileVersion != expectedVer {
+		return nil, fmt.Errorf("%w: StockHeader FileVersion does not match StockFile namespace", ErrMalformedXML)
+	}
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: trailing garbage after StockFile", ErrMalformedXML)
+		}
+		switch t := tok.(type) {
+		case xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return nil, fmt.Errorf("%w: trailing text after StockFile", ErrMalformedXML)
+			}
+		default:
+			return nil, fmt.Errorf("%w: unexpected trailing XML content", ErrMalformedXML)
+		}
+	}
+	return sf, nil
+}
+
+func decodeStockHeader(dec *xml.Decoder, ns string) (StockHeader, error) {
+	var h StockHeader
+	var seen [5]bool
+	lastOrder := -1
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return h, fmt.Errorf("%w: truncated StockHeader", ErrMalformedXML)
+		}
+		switch t := tok.(type) {
+		case xml.EndElement:
+			for i, ok := range seen {
+				if !ok {
+					names := []string{"FileVersion", "TaxRegistrationNumber", "FiscalYear", "EndDate", "NoStock"}
+					return h, fmt.Errorf("%w: missing StockHeader.%s", ErrMalformedXML, names[i])
+				}
+			}
+			return h, nil
+		case xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return h, fmt.Errorf("%w: unexpected text inside StockHeader", ErrMalformedXML)
+			}
+		case xml.Directive, xml.ProcInst:
+			return h, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside StockHeader", ErrMalformedXML)
+		case xml.StartElement:
+			if t.Name.Space != ns {
+				return h, fmt.Errorf("%w: StockHeader child namespace mismatch", ErrMalformedXML)
+			}
+			if len(t.Attr) > 0 {
+				return h, fmt.Errorf("%w: unexpected attribute on StockHeader child", ErrMalformedXML)
+			}
+			order := -1
+			switch t.Name.Local {
+			case "FileVersion":
+				order = 0
+			case "TaxRegistrationNumber":
+				order = 1
+			case "FiscalYear":
+				order = 2
+			case "EndDate":
+				order = 3
+			case "NoStock":
+				order = 4
+			default:
+				return h, fmt.Errorf("%w: unexpected element inside StockHeader", ErrMalformedXML)
+			}
+			if seen[order] || order < lastOrder {
+				return h, fmt.Errorf("%w: StockHeader element out of order or duplicated", ErrMalformedXML)
+			}
+			seen[order] = true
+			lastOrder = order
+			val, err := readLeafText(dec)
+			if err != nil {
+				return h, err
+			}
+			switch order {
+			case 0:
+				h.FileVersion = val
+			case 1:
+				h.TaxRegistrationNumber = strings.TrimSpace(val)
+			case 2:
+				y, err := strconv.Atoi(strings.TrimSpace(val))
+				if err != nil {
+					return h, fmt.Errorf("%w: FiscalYear must be an integer", ErrMalformedXML)
+				}
+				h.FiscalYear = y
+			case 3:
+				h.EndDate = strings.TrimSpace(val)
+			case 4:
+				switch strings.TrimSpace(val) {
+				case "true", "1":
+					h.NoStock = true
+				case "false", "0":
+					h.NoStock = false
+				default:
+					return h, fmt.Errorf("%w: NoStock must be true or false", ErrMalformedXML)
+				}
+			}
+		}
+	}
+}
+
+func decodeStockItem(dec *xml.Decoder, ns string) (Stock, error) {
+	var st Stock
+	var seen [7]bool
+	lastOrder := -1
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return st, fmt.Errorf("%w: truncated Stock element", ErrMalformedXML)
+		}
+		switch t := tok.(type) {
+		case xml.EndElement:
+			return st, nil
+		case xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return st, fmt.Errorf("%w: unexpected text inside Stock", ErrMalformedXML)
+			}
+		case xml.Directive, xml.ProcInst:
+			return st, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside Stock", ErrMalformedXML)
+		case xml.StartElement:
+			if t.Name.Space != ns {
+				return st, fmt.Errorf("%w: Stock child namespace mismatch", ErrMalformedXML)
+			}
+			if len(t.Attr) > 0 {
+				return st, fmt.Errorf("%w: unexpected attribute on Stock child", ErrMalformedXML)
+			}
+			order := -1
+			switch t.Name.Local {
+			case "ProductCategory":
+				order = 0
+			case "ProductCode":
+				order = 1
+			case "ProductDescription":
+				order = 2
+			case "ProductNumberCode":
+				order = 3
+			case "ClosingStockQuantity":
+				order = 4
+			case "UnitOfMeasure":
+				order = 5
+			case "ClosingStockValue":
+				order = 6
+			default:
+				return st, fmt.Errorf("%w: unexpected element inside Stock", ErrMalformedXML)
+			}
+			if seen[order] || order < lastOrder {
+				return st, fmt.Errorf("%w: Stock element out of order or duplicated", ErrMalformedXML)
+			}
+			seen[order] = true
+			lastOrder = order
+			val, err := readLeafText(dec)
+			if err != nil {
+				return st, err
+			}
+			switch order {
+			case 0:
+				st.ProductCategory = val
+			case 1:
+				st.ProductCode = val
+			case 2:
+				st.ProductDescription = val
+			case 3:
+				st.ProductNumberCode = val
+			case 4:
+				st.ClosingStockQuantity = strings.TrimSpace(val)
+			case 5:
+				st.UnitOfMeasure = val
+			case 6:
+				st.ClosingStockValue = strings.TrimSpace(val)
+			}
+		}
+	}
+}
+
+func readLeafText(dec *xml.Decoder) (string, error) {
+	var b strings.Builder
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", fmt.Errorf("%w: unexpected EOF reading element text", ErrMalformedXML)
+		}
+		switch t := tok.(type) {
+		case xml.EndElement:
+			return b.String(), nil
+		case xml.CharData:
+			b.Write(t)
+		case xml.Comment:
+			continue
+		default:
+			return "", fmt.Errorf("%w: unexpected nested XML inside leaf element", ErrMalformedXML)
+		}
+	}
+}
+
+// WriteXML validates sf with Check and writes an AT-compliant UTF-8 XML StockFile.
+// If Check finds any problem, nothing is written and the Problems error is returned.
+func WriteXML(w io.Writer, sf *StockFile) error {
+	if probs := Check(sf); len(probs) > 0 {
+		return probs
+	}
+	ns := Namespace201
+	if sf.Header.FileVersion == Version102 {
+		ns = Namespace102
+	}
+	var buf bytes.Buffer
+	buf.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	fmt.Fprintf(&buf, `<StockFile xmlns="%s">`+"\n", ns)
+	buf.WriteString("  <StockHeader>\n")
+	writeElem(&buf, "    ", "FileVersion", sf.Header.FileVersion)
+	writeElem(&buf, "    ", "TaxRegistrationNumber", sf.Header.TaxRegistrationNumber)
+	writeElem(&buf, "    ", "FiscalYear", strconv.Itoa(sf.Header.FiscalYear))
+	writeElem(&buf, "    ", "EndDate", sf.Header.EndDate)
+	writeElem(&buf, "    ", "NoStock", strconv.FormatBool(sf.Header.NoStock))
+	buf.WriteString("  </StockHeader>\n")
+	for _, st := range sf.Stocks {
+		buf.WriteString("  <Stock>\n")
+		writeElem(&buf, "    ", "ProductCategory", st.ProductCategory)
+		writeElem(&buf, "    ", "ProductCode", st.ProductCode)
+		writeElem(&buf, "    ", "ProductDescription", st.ProductDescription)
+		writeElem(&buf, "    ", "ProductNumberCode", st.ProductNumberCode)
+		writeElem(&buf, "    ", "ClosingStockQuantity", st.ClosingStockQuantity)
+		writeElem(&buf, "    ", "UnitOfMeasure", st.UnitOfMeasure)
+		if sf.Header.FileVersion == Version201 || st.ClosingStockValue != "" {
+			writeElem(&buf, "    ", "ClosingStockValue", st.ClosingStockValue)
+		}
+		buf.WriteString("  </Stock>\n")
+	}
+	buf.WriteString("</StockFile>\n")
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+func writeElem(buf *bytes.Buffer, indent, name, val string) {
+	buf.WriteString(indent)
+	buf.WriteByte('<')
+	buf.WriteString(name)
+	buf.WriteByte('>')
+	_ = xml.EscapeText(buf, []byte(val))
+	buf.WriteString("</")
+	buf.WriteString(name)
+	buf.WriteString(">\n")
+}
+
+// decodeXMLCharset validates or transcodes XML bytes declared as UTF-8, Windows-1252,
+// ISO-8859-1, or ISO-8859-15 into strict UTF-8 and normalizes the XML declaration.
+func decodeXMLCharset(raw []byte) ([]byte, error) {
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	enc := detectXMLEncoding(raw)
+	norm := strings.ToLower(strings.TrimSpace(enc))
+	switch norm {
+	case "", "utf-8", "utf8":
+		if !utf8.Valid(raw) {
+			return nil, fmt.Errorf("%w: invalid UTF-8 byte sequence", ErrMalformedXML)
+		}
+		return raw, nil
+	case "windows-1252", "cp1252":
+		utf8Out, err := decodeSingleByte(raw, cp1252Table)
+		if err != nil {
+			return nil, err
+		}
+		return rewriteEncodingDecl(utf8Out), nil
+	case "iso-8859-1", "iso8859-1", "latin1", "latin-1":
+		utf8Out := decodeLatin1(raw)
+		return rewriteEncodingDecl(utf8Out), nil
+	case "iso-8859-15", "iso8859-15", "latin9", "latin-9":
+		utf8Out := decodeLatin9(raw)
+		return rewriteEncodingDecl(utf8Out), nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported XML character encoding", ErrMalformedXML)
+	}
+}
+
+func detectXMLEncoding(raw []byte) string {
+	head := raw
+	if len(head) > 256 {
+		head = head[:256]
+	}
+	s := strings.TrimSpace(string(head))
+	if !strings.HasPrefix(s, "<?xml") {
+		return ""
+	}
+	end := strings.Index(s, "?>")
+	if end < 0 {
+		return ""
+	}
+	decl := s[:end]
+	lower := strings.ToLower(decl)
+	idx := strings.Index(lower, "encoding")
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(decl[idx+len("encoding"):])
+	if !strings.HasPrefix(rest, "=") {
+		return ""
+	}
+	rest = strings.TrimSpace(rest[1:])
+	if len(rest) < 2 {
+		return ""
+	}
+	q := rest[0]
+	if q != '"' && q != '\'' {
+		return ""
+	}
+	closeIdx := strings.IndexByte(rest[1:], q)
+	if closeIdx < 0 {
+		return ""
+	}
+	return rest[1 : 1+closeIdx]
+}
+
+func rewriteEncodingDecl(utf8Bytes []byte) []byte {
+	trimmed := bytes.TrimSpace(utf8Bytes)
+	if !bytes.HasPrefix(trimmed, []byte("<?xml")) {
+		return utf8Bytes
+	}
+	end := bytes.Index(utf8Bytes, []byte("?>"))
+	if end < 0 {
+		return utf8Bytes
+	}
+	var out bytes.Buffer
+	out.Grow(len(utf8Bytes) + 16)
+	out.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)
+	out.Write(utf8Bytes[end+2:])
+	return out.Bytes()
+}
+
+var cp1252Table = [128]rune{
+	0x20AC, -1, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, -1, 0x017D, -1,
+	-1, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, -1, 0x017E, 0x0178,
+	0x00A0, 0x00A1, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7,
+	0x00A8, 0x00A9, 0x00AA, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+	0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7,
+	0x00B8, 0x00B9, 0x00BA, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x00BF,
+	0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x00C7,
+	0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF,
+	0x00D0, 0x00D1, 0x00D2, 0x00D3, 0x00D4, 0x00D5, 0x00D6, 0x00D7,
+	0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x00DD, 0x00DE, 0x00DF,
+	0x00E0, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x00E7,
+	0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF,
+	0x00F0, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x00F7,
+	0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x00FF,
+}
+
+func decodeSingleByte(raw []byte, high [128]rune) ([]byte, error) {
+	var out bytes.Buffer
+	out.Grow(len(raw) + len(raw)/8)
+	for _, b := range raw {
+		if b < 0x80 {
+			out.WriteByte(b)
+			continue
+		}
+		r := high[b-0x80]
+		if r < 0 {
+			return nil, fmt.Errorf("%w: invalid Windows-1252 byte", ErrMalformedXML)
+		}
+		out.WriteRune(r)
+	}
+	return out.Bytes(), nil
+}
+
+func decodeLatin1(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw) + len(raw)/8)
+	for _, b := range raw {
+		out.WriteRune(rune(b))
+	}
+	return out.Bytes()
+}
+
+func decodeLatin9(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw) + len(raw)/8)
+	for _, b := range raw {
+		var r rune
+		switch b {
+		case 0xA4:
+			r = 0x20AC // €
+		case 0xA6:
+			r = 0x0160 // Š
+		case 0xA8:
+			r = 0x0161 // š
+		case 0xB4:
+			r = 0x017D // Ž
+		case 0xB8:
+			r = 0x017E // ž
+		case 0xBC:
+			r = 0x0152 // Œ
+		case 0xBD:
+			r = 0x0153 // œ
+		case 0xBE:
+			r = 0x0178 // Ÿ
+		default:
+			r = rune(b)
+		}
+		out.WriteRune(r)
+	}
+	return out.Bytes()
+}

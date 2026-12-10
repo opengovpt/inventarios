@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>inventariosd · Comunicação de Inventários AT</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>inventariosd</h1>
+    <p class="subtitle">Validação e conversão local · Comunicação de Inventários AT (Portaria n.º 2/2015 v1_02 e Portaria n.º 126/2019 v2_01)</p>
+  </div>
+</header>
+
+<main>
+  <p id="offline" class="notice bad" role="alert" hidden>O inventariosd não responde. Se o terminou, abra-o de novo.</p>
+
+  <section id="ended" hidden>
+    <h2>O inventariosd está a terminar</h2>
+    <p>Deixou de correr neste computador. Pode fechar esta página.</p>
+  </section>
+
+  <section id="work">
+    <h2>Validar e converter ficheiro de inventário</h2>
+    <p class="small">Tudo corre localmente, só neste computador. Nenhum ficheiro, NIF, artigo ou valor sai para a internet. Aceita XML (<code>1_02</code> e <code>2_01</code>) e CSV (<code>;</code> e decimais com <code>,</code>) em UTF-8, Windows-1252, ISO-8859-1 e ISO-8859-15.</p>
+
+    <details id="csv-options">
+      <summary>Cabeçalho fiscal para ficheiros CSV (NIF, ano fiscal e data de fim)</summary>
+      <div class="options-grid">
+        <div class="fields">
+          <div>
+            <label for="csv-nif">NIF da entidade</label>
+            <input id="csv-nif" type="text" inputmode="numeric" maxlength="9" placeholder="599999993" autocomplete="off">
+          </div>
+          <div>
+            <label for="csv-year">Ano fiscal</label>
+            <input id="csv-year" type="number" min="2000" max="9999" value="2026">
+          </div>
+          <div>
+            <label for="csv-enddate">Data de fim (AAAA-MM-DD)</label>
+            <input id="csv-enddate" type="text" maxlength="10" value="2026-12-31" autocomplete="off">
+          </div>
+        </div>
+        <p class="small">Os ficheiros CSV da AT não incluem cabeçalho fiscal; a versão (<code>1_02</code> com 6 colunas ou <code>2_01</code> valorizado com 7 colunas) é detetada automaticamente. Para ficheiros XML estes campos são ignorados.</p>
+        <div>
+          <button type="button" id="recheck" hidden>Reanalisar ficheiro atual com este cabeçalho</button>
+        </div>
+      </div>
+    </details>
+
+    <div id="dropzone" class="dropzone">
+      <p class="drop-title">Arraste um ficheiro XML ou CSV de inventário para aqui</p>
+      <p class="small">ou escolha um ficheiro do seu computador (até 16 MiB na página; para ficheiros maiores use <code>inventariosd check</code>).</p>
+      <input id="file" type="file" accept=".xml,.csv,text/xml,application/xml,text/csv,text/plain" hidden>
+      <button type="button" id="pick">Escolher ficheiro XML ou CSV</button>
+    </div>
+
+    <p id="status" class="notice" role="status" aria-live="polite" hidden></p>
+
+    <div id="result" hidden>
+      <article class="card">
+        <div class="result-head">
+          <h3 id="filename"></h3>
+          <span id="badge" class="badge"></span>
+        </div>
+        <dl id="metrics" class="metrics"></dl>
+        <div id="export-actions" class="row export-row" hidden>
+          <button type="button" id="dl-xml">Descarregar XML AT</button>
+          <button type="button" id="dl-csv" class="quiet">Descarregar CSV AT</button>
+        </div>
+      </article>
+
+      <article id="cat-card" class="card" hidden>
+        <h3>Resumo por categoria de produto (AT)</h3>
+        <div class="rows">
+          <table>
+            <thead>
+              <tr>
+                <th>Código</th>
+                <th>Descrição</th>
+                <th>Artigos</th>
+                <th>Valor total</th>
+              </tr>
+            </thead>
+            <tbody id="cat-body"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="unit-card" class="card" hidden>
+        <h3>Resumo por unidade de medida</h3>
+        <div class="rows">
+          <table>
+            <thead>
+              <tr>
+                <th>Unidade</th>
+                <th>Artigos</th>
+                <th>Quantidade total</th>
+                <th>Valor total</th>
+              </tr>
+            </thead>
+            <tbody id="unit-body"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="problems-card" class="card" hidden>
+        <h3 id="problems-title"></h3>
+        <div class="rows">
+          <table>
+            <thead><tr><th>Campo</th><th>Problema</th></tr></thead>
+            <tbody id="problems-body"></tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+
+    <details id="ai">
+      <summary>Ligar uma IA neste computador</summary>
+      <p>Uma IA neste computador pode consultar os códigos oficiais de categoria, validar ficheiros XML ou CSV de inventário,
+      calcular totais exatos por categoria e unidade, e converter CSV para XML <code>2_01</code> pronto a submeter no Portal das Finanças.
+      O inventariosd nunca envia dados para a Autoridade Tributária nem para a internet.</p>
+      <p>No <strong>Claude Desktop</strong>, em Definições, Programador, Editar configuração, junte:</p>
+      <div class="code"><pre id="desktop"></pre><button type="button" class="quiet" data-copy="desktop">Copiar</button></div>
+      <p>No <strong>Claude Code</strong>:</p>
+      <div class="code"><pre id="code"></pre><button type="button" class="quiet" data-copy="code">Copiar</button></div>
+      <p>No <strong>Codex</strong>:</p>
+      <div class="code"><pre id="codex"></pre><button type="button" class="quiet" data-copy="codex">Copiar</button></div>
+      <p>Noutro cliente MCP que arranque programas, o comando é o caminho acima e o argumento é
+      <code>mcp</code>. O inventariosd tem de estar aberto antes de a IA se ligar.</p>
+      <p class="small">A IA de um fornecedor vê o que as ferramentas devolvem, incluindo NIFs, referências
+      de artigos e valores de inventário. Antes de a ligar, confirme que as regras de confidencialidade e
+      proteção de dados da entidade o permitem.</p>
+    </details>
+  </section>
+</main>
+
+<footer>
+  <span id="version"></span>
+  <span>Projeto independente, sem ligação à Autoridade Tributária e Aduaneira (AT).</span>
+  <button type="button" id="quit" class="quiet">Terminar o inventariosd</button>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

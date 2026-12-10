@@ -1,0 +1,7 @@
+// The library and inventariosd, developed together: inventariosd builds against the library beside it.
+go 1.26.0
+
+use (
+	.
+	./inventariosd
+)
