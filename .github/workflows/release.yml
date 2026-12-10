@@ -8,9 +8,6 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: inventariosd
     env:
       GOWORK: 'off'
       CGO_ENABLED: '0'
@@ -22,7 +19,11 @@ jobs:
         with:
           go-version: '1.26.x'
           cache: false
-      - run: go vet ./... && go test ./...
+      - name: Verify inventariosd/go.mod has no replace directive
+        run: '! grep -Eq "^replace[[:space:]]" inventariosd/go.mod'
+      - run: go vet ./... && go test -count=1 ./...
+      - working-directory: inventariosd
+        run: go vet ./... && go test -count=1 ./...
 
   release:
     needs: test
@@ -33,7 +34,7 @@ jobs:
       run:
         working-directory: inventariosd
     env:
-      GOWORK: 'off' # build against the library version required by inventariosd/go.mod
+      GOWORK: 'off'
       CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -5,10 +5,42 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
+
+const xmlSchemaInstanceNS = "http://www.w3.org/2001/XMLSchema-instance"
+
+// trimXMLSpace strips only W3C XML 1.0 ASCII whitespace (#x20, #x9, #xD, #xA),
+// matching XSD whiteSpace="collapse" without stripping Unicode spaces like NBSP.
+func trimXMLSpace(s string) string {
+	return strings.Trim(s, " \t\r\n")
+}
+
+func isAllXMLSpace(b []byte) bool {
+	for _, c := range b {
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasForbiddenAttrs(attrs []xml.Attr, allowXSI bool) bool {
+	for _, a := range attrs {
+		if (a.Name.Space == "" && a.Name.Local == "xmlns") || a.Name.Space == "xmlns" {
+			continue
+		}
+		if allowXSI && a.Name.Space == xmlSchemaInstanceNS &&
+			(a.Name.Local == "schemaLocation" || a.Name.Local == "noNamespaceSchemaLocation") {
+			continue
+		}
+		return true
+	}
+	return false
+}
 
 // ReadXML parses an AT Comunicação de Inventários XML document (v1_02 or v2_01)
 // up to DefaultMaxBytes (64 MiB). It supports UTF-8 (with optional BOM),
@@ -22,11 +54,15 @@ func ReadXMLMax(r io.Reader, maxBytes int64) (*StockFile, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBytes
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	limit := maxBytes + 1
+	if maxBytes == math.MaxInt64 {
+		limit = math.MaxInt64
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, limit))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMalformedXML, err)
 	}
-	if int64(len(raw)) > maxBytes {
+	if maxBytes < math.MaxInt64 && int64(len(raw)) > maxBytes {
 		return nil, ErrTooLarge
 	}
 	utf8Bytes, err := decodeXMLCharset(raw)
@@ -51,7 +87,7 @@ func ReadXMLMax(r io.Reader, maxBytes int64) (*StockFile, error) {
 		case xml.ProcInst, xml.Comment:
 			continue
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isAllXMLSpace(t) {
 				return nil, fmt.Errorf("%w: unexpected text before root element", ErrMalformedXML)
 			}
 		case xml.Directive:
@@ -68,6 +104,9 @@ func ReadXMLMax(r io.Reader, maxBytes int64) (*StockFile, error) {
 parsedRoot:
 	if root.Name.Local != "StockFile" {
 		return nil, fmt.Errorf("%w: root element must be StockFile", ErrMalformedXML)
+	}
+	if hasForbiddenAttrs(root.Attr, true) {
+		return nil, fmt.Errorf("%w: unexpected attribute on StockFile", ErrMalformedXML)
 	}
 	expectedVer := ""
 	switch root.Name.Space {
@@ -93,7 +132,7 @@ parsedRoot:
 		case xml.Comment:
 			continue
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isAllXMLSpace(t) {
 				return nil, fmt.Errorf("%w: unexpected character data inside StockFile", ErrMalformedXML)
 			}
 		case xml.Directive, xml.ProcInst:
@@ -101,6 +140,9 @@ parsedRoot:
 		case xml.StartElement:
 			if t.Name.Space != root.Name.Space {
 				return nil, fmt.Errorf("%w: element namespace mismatch", ErrMalformedXML)
+			}
+			if hasForbiddenAttrs(t.Attr, false) {
+				return nil, fmt.Errorf("%w: unexpected attribute on %s", ErrMalformedXML, t.Name.Local)
 			}
 			switch t.Name.Local {
 			case "StockHeader":
@@ -147,7 +189,7 @@ afterRoot:
 		case xml.Comment:
 			continue
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isAllXMLSpace(t) {
 				return nil, fmt.Errorf("%w: trailing text after StockFile", ErrMalformedXML)
 			}
 		default:
@@ -178,7 +220,7 @@ func decodeStockHeader(dec *xml.Decoder, ns string) (StockHeader, error) {
 		case xml.Comment:
 			continue
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isAllXMLSpace(t) {
 				return h, fmt.Errorf("%w: unexpected text inside StockHeader", ErrMalformedXML)
 			}
 		case xml.Directive, xml.ProcInst:
@@ -187,7 +229,7 @@ func decodeStockHeader(dec *xml.Decoder, ns string) (StockHeader, error) {
 			if t.Name.Space != ns {
 				return h, fmt.Errorf("%w: StockHeader child namespace mismatch", ErrMalformedXML)
 			}
-			if len(t.Attr) > 0 {
+			if hasForbiddenAttrs(t.Attr, false) {
 				return h, fmt.Errorf("%w: unexpected attribute on StockHeader child", ErrMalformedXML)
 			}
 			order := -1
@@ -218,17 +260,17 @@ func decodeStockHeader(dec *xml.Decoder, ns string) (StockHeader, error) {
 			case 0:
 				h.FileVersion = val
 			case 1:
-				h.TaxRegistrationNumber = strings.TrimSpace(val)
+				h.TaxRegistrationNumber = trimXMLSpace(val)
 			case 2:
-				y, err := strconv.Atoi(strings.TrimSpace(val))
+				y, err := strconv.Atoi(trimXMLSpace(val))
 				if err != nil {
 					return h, fmt.Errorf("%w: FiscalYear must be an integer", ErrMalformedXML)
 				}
 				h.FiscalYear = y
 			case 3:
-				h.EndDate = strings.TrimSpace(val)
+				h.EndDate = trimXMLSpace(val)
 			case 4:
-				switch strings.TrimSpace(val) {
+				switch trimXMLSpace(val) {
 				case "true", "1":
 					h.NoStock = true
 				case "false", "0":
@@ -256,7 +298,7 @@ func decodeStockItem(dec *xml.Decoder, ns string) (Stock, error) {
 		case xml.Comment:
 			continue
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isAllXMLSpace(t) {
 				return st, fmt.Errorf("%w: unexpected text inside Stock", ErrMalformedXML)
 			}
 		case xml.Directive, xml.ProcInst:
@@ -265,7 +307,7 @@ func decodeStockItem(dec *xml.Decoder, ns string) (Stock, error) {
 			if t.Name.Space != ns {
 				return st, fmt.Errorf("%w: Stock child namespace mismatch", ErrMalformedXML)
 			}
-			if len(t.Attr) > 0 {
+			if hasForbiddenAttrs(t.Attr, false) {
 				return st, fmt.Errorf("%w: unexpected attribute on Stock child", ErrMalformedXML)
 			}
 			order := -1
@@ -306,11 +348,11 @@ func decodeStockItem(dec *xml.Decoder, ns string) (Stock, error) {
 			case 3:
 				st.ProductNumberCode = val
 			case 4:
-				st.ClosingStockQuantity = strings.TrimSpace(val)
+				st.ClosingStockQuantity = trimXMLSpace(val)
 			case 5:
 				st.UnitOfMeasure = val
 			case 6:
-				st.ClosingStockValue = strings.TrimSpace(val)
+				st.ClosingStockValue = trimXMLSpace(val)
 			}
 		}
 	}
@@ -392,11 +434,16 @@ func decodeXMLCharset(raw []byte) ([]byte, error) {
 	enc := detectXMLEncoding(raw)
 	norm := strings.ToLower(strings.TrimSpace(enc))
 	switch norm {
-	case "", "utf-8", "utf8":
+	case "", "utf-8":
 		if !utf8.Valid(raw) {
 			return nil, fmt.Errorf("%w: invalid UTF-8 byte sequence", ErrMalformedXML)
 		}
 		return raw, nil
+	case "utf8":
+		if !utf8.Valid(raw) {
+			return nil, fmt.Errorf("%w: invalid UTF-8 byte sequence", ErrMalformedXML)
+		}
+		return rewriteEncodingDecl(raw), nil
 	case "windows-1252", "cp1252":
 		utf8Out, err := decodeSingleByte(raw, cp1252Table)
 		if err != nil {

@@ -220,19 +220,24 @@ func TestMCPToolsAndScrubbing(t *testing.T) {
 		t.Fatalf("unexpected tool error: %+v", res.Content)
 	}
 
-	// Spoofed Mcp-Method: subscriptions/listen carrying tools/call must be rejected with 400.
-	spoofReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inventarios_list_categories"}}`))
-	spoofReq.Header.Set("Authorization", "Bearer "+testToken)
-	spoofReq.Header.Set("Content-Type", "application/json")
-	spoofReq.Header.Set("Accept", "application/json, text/event-stream")
-	spoofReq.Header.Set("Mcp-Method", "subscriptions/listen")
-	spoofRes, err := http.DefaultClient.Do(spoofReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spoofRes.Body.Close()
-	if spoofRes.StatusCode != http.StatusBadRequest {
-		t.Fatalf("spoofed subscriptions/listen want 400, got %d", spoofRes.StatusCode)
+	// Spoofed Mcp-Method: subscriptions/listen carrying tools/call (including case-variant METHOD key) must be rejected with 400.
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inventarios_list_categories"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","METHOD":"subscriptions/listen","params":{"name":"inventarios_list_categories"}}`,
+	} {
+		spoofReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(body))
+		spoofReq.Header.Set("Authorization", "Bearer "+testToken)
+		spoofReq.Header.Set("Content-Type", "application/json")
+		spoofReq.Header.Set("Accept", "application/json, text/event-stream")
+		spoofReq.Header.Set("Mcp-Method", "subscriptions/listen")
+		spoofRes, err := http.DefaultClient.Do(spoofReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spoofRes.Body.Close()
+		if spoofRes.StatusCode != http.StatusBadRequest {
+			t.Fatalf("spoofed subscriptions/listen want 400, got %d for %s", spoofRes.StatusCode, body)
+		}
 	}
 
 	// Unsupported protocol version (-32022) preserves data.supported and drops data.requested.

@@ -3,24 +3,74 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  test:
+  library:
     runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
     strategy:
       matrix:
-        module: [., inventariosd] # the library on the oldest Go it allows, and inventariosd
-    env:
-      GOWORK: ${{ matrix.module == '.' && 'off' || '' }} # the library alone; inventariosd with the library beside it
-    defaults:
-      run:
-        working-directory: ${{ matrix.module }}
+        go-version: ['1.22.x', '1.26.x']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version-file: ${{ matrix.module }}/go.mod
+          go-version: ${{ matrix.go-version }}
           cache: false
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
-      - run: go test -race ./...
+      - run: go test -count=1 -race ./...
+
+  inventariosd:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: inventariosd
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -count=1 -race ./...
+
+  xsd:
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Install xmllint
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxml2-utils
+      - name: Fetch official AT Stock_1_2.xsd and Stock_2_01.xsd and verify SHA-256
+        run: |
+          curl -fsSL --retry 3 --retry-delay 5 \
+            https://raw.githubusercontent.com/exosoftware/pt-plus/cce19ca438eb9839f4952a35f4a8a363c2180921/ptplus_stock/static/src/xsd/Stock_1_2.xsd \
+            -o /tmp/Stock_1_2.xsd
+          curl -fsSL --retry 3 --retry-delay 5 \
+            https://raw.githubusercontent.com/marcolopes/dma/85d3706b86ce5c8b3b4791467ace115c84a40e4a/org.dma.xml/xsd/Stock_2_01.xsd \
+            -o /tmp/Stock_2_01.xsd
+          printf '%s\n' \
+            '51621caee39ab4d76fb9cf1b26294fb1399fa761e1fe047524b546e800459392  /tmp/Stock_1_2.xsd' \
+            '7b83df773d8adb2e04f2846a8e862ef981731b90c98b60df6c0ff1b449f3192e  /tmp/Stock_2_01.xsd' \
+            | sha256sum -c -
+      - name: Run XSD conformance tests
+        env:
+          INVENTARIOS_XSD_102: /tmp/Stock_1_2.xsd
+          INVENTARIOS_XSD_201: /tmp/Stock_2_01.xsd
+        run: go test -v -run TestTheSchema .

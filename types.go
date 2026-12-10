@@ -24,6 +24,10 @@ const (
 
 	// DefaultMaxBytes caps ReadXML and ReadCSV input sizes at 64 MiB.
 	DefaultMaxBytes int64 = 64 << 20
+
+	// DefaultMaxProblems caps the number of Problem entries returned by Check
+	// so pathological files cannot amplify memory usage.
+	DefaultMaxProblems = 1000
 )
 
 // ProductCategory values defined in Portaria n.º 2/2015 and Portaria n.º 126/2019.

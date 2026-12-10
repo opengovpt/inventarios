@@ -77,8 +77,7 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 
 	ctx, quit := context.WithCancel(ctx)
 	defer quit()
-	s, h := newService(secret(), log)
-	s.appMode = true
+	s, h := newServiceWithOpts(secret(), true, log)
 	a := &app{s: s, log: log, quit: quit}
 	a.routes()
 
@@ -312,20 +311,24 @@ func (a *app) inspectInventory(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	probs := inventarios.Check(sf)
+	probs, total := inventarios.CheckLimit(sf, inventarios.DefaultMaxProblems)
 	if probs == nil {
 		probs = []inventarios.Problem{}
 	}
 	answer(w, http.StatusOK, struct {
-		Valid    bool                  `json:"valid"`
-		Format   string                `json:"format"`
-		Problems []inventarios.Problem `json:"problems"`
-		Summary  inventarios.Summary   `json:"summary"`
+		Valid        bool                  `json:"valid"`
+		Format       string                `json:"format"`
+		ProblemCount int                   `json:"problemCount"`
+		Truncated    bool                  `json:"truncated,omitempty"`
+		Problems     []inventarios.Problem `json:"problems"`
+		Summary      inventarios.Summary   `json:"summary"`
 	}{
-		Valid:    len(probs) == 0,
-		Format:   fmtName,
-		Problems: probs,
-		Summary:  inventarios.Summarize(sf),
+		Valid:        total == 0,
+		Format:       fmtName,
+		ProblemCount: total,
+		Truncated:    total > len(probs),
+		Problems:     probs,
+		Summary:      inventarios.SummarizeWithValid(sf, total == 0),
 	})
 }
 
@@ -420,15 +423,38 @@ func writeNote(n note) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.Marshal(n)
 	if err != nil {
 		return err
 	}
-	_ = os.Remove(p)
-	return os.WriteFile(p, b, 0o600)
+	tmp, err := os.CreateTemp(dir, "app.json.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func readNote() (note, error) {

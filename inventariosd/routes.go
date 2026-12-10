@@ -101,10 +101,12 @@ func (s *service) registerRoutes() {
 
 	type validateOut struct {
 		Body struct {
-			Valid    bool                  `json:"valid"`
-			Format   string                `json:"format"`
-			Problems []inventarios.Problem `json:"problems"`
-			Summary  inventarios.Summary   `json:"summary"`
+			Valid        bool                  `json:"valid"`
+			Format       string                `json:"format"`
+			ProblemCount int                   `json:"problemCount"`
+			Truncated    bool                  `json:"truncated,omitempty"`
+			Problems     []inventarios.Problem `json:"problems"`
+			Summary      inventarios.Summary   `json:"summary"`
 		}
 	}
 	add(s, huma.Operation{
@@ -122,15 +124,17 @@ func (s *service) registerRoutes() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		probs := inventarios.Check(sf)
+		probs, total := inventarios.CheckLimit(sf, inventarios.DefaultMaxProblems)
 		if probs == nil {
 			probs = []inventarios.Problem{}
 		}
 		out := &validateOut{}
-		out.Body.Valid = len(probs) == 0
+		out.Body.Valid = total == 0
 		out.Body.Format = fmtName
+		out.Body.ProblemCount = total
+		out.Body.Truncated = total > len(probs)
 		out.Body.Problems = probs
-		out.Body.Summary = inventarios.Summarize(sf)
+		out.Body.Summary = inventarios.SummarizeWithValid(sf, total == 0)
 		return out, nil
 	})
 
@@ -299,7 +303,7 @@ func (s *service) registerRoutes() {
 		out := &convertOut{}
 		out.Body.Format = in.Body.To
 		out.Body.Content = buf.String()
-		out.Body.Summary = inventarios.Summarize(sf)
+		out.Body.Summary = inventarios.SummarizeWithValid(sf, true)
 		return out, nil
 	})
 }

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -68,6 +69,8 @@ func main() {
 		err = runConvert(ctx, args)
 	case "version", "--version":
 		fmt.Printf("inventariosd %s\n", version())
+	case "help", "-h", "--help":
+		fmt.Println("usage: inventariosd app | serve | openapi | mcp | check | convert | version")
 	default:
 		err = &exitError{code: 2, err: fmt.Errorf("unknown command %q: inventariosd app | serve | openapi | mcp | check | convert | version", cmd)}
 	}
@@ -87,7 +90,12 @@ func untilAskedToEnd(ctx context.Context) (context.Context, context.CancelFunc) 
 	if !signal.Ignored(syscall.SIGHUP) {
 		asks = append(asks, syscall.SIGHUP)
 	}
-	return signal.NotifyContext(ctx, asks...)
+	sctx, stop := signal.NotifyContext(ctx, asks...)
+	go func() {
+		<-sctx.Done()
+		stop()
+	}()
+	return sctx, stop
 }
 
 func validateToken(token string) error {
@@ -151,14 +159,14 @@ func serveOn(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Hand
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		<-ctx.Done()
-		shut, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		shut, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shut)
 	}()
@@ -214,11 +222,15 @@ func readInputBytes(arg string, maxBytes int64) ([]byte, error) {
 		defer f.Close()
 		r = f
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	limit := maxBytes + 1
+	if maxBytes == math.MaxInt64 {
+		limit = math.MaxInt64
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, limit))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(raw)) > maxBytes {
+	if maxBytes < math.MaxInt64 && int64(len(raw)) > maxBytes {
 		return nil, fmt.Errorf("%w (pass --max-bytes with a larger byte limit)", inventarios.ErrTooLarge)
 	}
 	return raw, nil
@@ -286,20 +298,24 @@ func runCheck(ctx context.Context, args []string) error {
 	if err != nil {
 		return &exitError{code: 2, err: err}
 	}
-	probs := inventarios.Check(sf)
+	probs, total := inventarios.CheckLimit(sf, inventarios.DefaultMaxProblems)
 	if probs == nil {
 		probs = []inventarios.Problem{}
 	}
 	report := struct {
-		Valid    bool                  `json:"valid"`
-		Format   string                `json:"format"`
-		Problems []inventarios.Problem `json:"problems"`
-		Summary  inventarios.Summary   `json:"summary"`
+		Valid        bool                  `json:"valid"`
+		Format       string                `json:"format"`
+		ProblemCount int                   `json:"problemCount"`
+		Truncated    bool                  `json:"truncated,omitempty"`
+		Problems     []inventarios.Problem `json:"problems"`
+		Summary      inventarios.Summary   `json:"summary"`
 	}{
-		Valid:    len(probs) == 0,
-		Format:   fmtName,
-		Problems: probs,
-		Summary:  inventarios.Summarize(sf),
+		Valid:        total == 0,
+		Format:       fmtName,
+		ProblemCount: total,
+		Truncated:    total > len(probs),
+		Problems:     probs,
+		Summary:      inventarios.SummarizeWithValid(sf, total == 0),
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")

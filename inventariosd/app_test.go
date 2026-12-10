@@ -155,6 +155,16 @@ func TestAppSecurityInspectConvertAndRelay(t *testing.T) {
 	rcancel()
 	<-relayDone
 
+	// /docs must be disabled in app mode (no external unpkg.com script on app origin).
+	docsRes, err := http.Get(base + "/docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docsRes.Body.Close()
+	if docsRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("/docs in app mode want 404, got %d", docsRes.StatusCode)
+	}
+
 	// Quit via /app/quit.
 	qReq, _ := http.NewRequest(http.MethodPost, base+"/app/quit", strings.NewReader(`{}`))
 	qReq.Header.Set("Content-Type", "application/json")

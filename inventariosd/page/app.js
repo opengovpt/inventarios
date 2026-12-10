@@ -162,9 +162,13 @@ function renderReport(fileName, data) {
   const pBody = $('problems-body');
   pBody.replaceChildren();
   if (data.problems && data.problems.length > 0) {
-    $('problems-title').textContent = data.problems.length === 1
-      ? '1 problema de validação'
-      : data.problems.length + ' problemas de validação';
+    if (data.truncated && data.problemCount > data.problems.length) {
+      $('problems-title').textContent = data.problemCount + ' problemas de validação (a mostrar os primeiros ' + data.problems.length + ')';
+    } else {
+      $('problems-title').textContent = data.problems.length === 1
+        ? '1 problema de validação'
+        : data.problems.length + ' problemas de validação';
+    }
     for (const p of data.problems) {
       const tr = el('tr');
       tr.append(el('td', p.field || '—', 'mono'), el('td', p.message));

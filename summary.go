@@ -11,9 +11,17 @@ func Summarize(sf *StockFile) Summary {
 	if sf == nil {
 		return Summary{ByCategory: []CategorySummary{}, ByUnit: []UnitSummary{}}
 	}
-	probs := Check(sf)
+	return SummarizeWithValid(sf, isValid(sf))
+}
+
+// SummarizeWithValid computes exact rational-arithmetic summaries using a precomputed
+// validity flag so callers that already ran CheckLimit avoid validating twice.
+func SummarizeWithValid(sf *StockFile, valid bool) Summary {
+	if sf == nil {
+		return Summary{ByCategory: []CategorySummary{}, ByUnit: []UnitSummary{}}
+	}
 	sum := Summary{
-		Valid:                 len(probs) == 0,
+		Valid:                 valid,
 		FileVersion:           sf.Header.FileVersion,
 		TaxRegistrationNumber: sf.Header.TaxRegistrationNumber,
 		FiscalYear:            sf.Header.FiscalYear,

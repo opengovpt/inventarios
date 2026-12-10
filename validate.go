@@ -59,14 +59,38 @@ func ValidateNIF(s string) bool {
 }
 
 // Check validates a StockFile against AT's Portaria n.º 2/2015 (1_02) or Portaria n.º 126/2019 (2_01)
-// XSD and statutory business rules. It reports all violations in a single pass.
+// XSD and statutory business rules. At most DefaultMaxProblems (1,000) problems are returned;
+// use CheckLimit to obtain the full problem count alongside a bounded slice.
 func Check(sf *StockFile) Problems {
+	ps, _ := CheckLimit(sf, DefaultMaxProblems)
+	return ps
+}
+
+// CheckLimit validates sf and returns up to maxProblems violations together with
+// the total violation count. If maxProblems <= 0, DefaultMaxProblems is used.
+func CheckLimit(sf *StockFile, maxProblems int) (Problems, int) {
+	if maxProblems <= 0 {
+		maxProblems = DefaultMaxProblems
+	}
+	return checkInternal(sf, maxProblems, false)
+}
+
+func isValid(sf *StockFile) bool {
+	_, total := checkInternal(sf, 1, true)
+	return total == 0
+}
+
+func checkInternal(sf *StockFile, maxProblems int, stopAtFirst bool) (Problems, int) {
 	var ps Problems
+	total := 0
 	if sf == nil {
-		return Problems{{Field: "stockFile", Message: "stock file is nil"}}
+		return Problems{{Field: "stockFile", Message: "stock file is nil"}}, 1
 	}
 	add := func(field, msg string) {
-		ps = append(ps, Problem{Field: field, Message: msg})
+		total++
+		if !stopAtFirst && len(ps) < maxProblems {
+			ps = append(ps, Problem{Field: field, Message: msg})
+		}
 	}
 
 	ver := sf.Header.FileVersion
@@ -94,6 +118,9 @@ func Check(sf *StockFile) Problems {
 		}
 	} else if len(sf.Stocks) == 0 {
 		add("stocks", "must contain at least one product when header.noStock is false")
+	}
+	if stopAtFirst && total > 0 {
+		return nil, total
 	}
 
 	seenCodes := make(map[string]int, len(sf.Stocks))
@@ -145,9 +172,12 @@ func Check(sf *StockFile) Problems {
 				add(prefix+".closingStockValue", err.Error())
 			}
 		}
+		if stopAtFirst && total > 0 {
+			return nil, total
+		}
 	}
 
-	return ps
+	return ps, total
 }
 
 func checkDate(s string) error {
@@ -179,15 +209,24 @@ func checkText(add func(string, string), field, s string, minLen, maxLen int) {
 		return
 	}
 	for _, r := range s {
-		if r == 0 || (r < 0x20 && r != '\t' && r != '\n' && r != '\r') {
-			add(field, "contains forbidden XML control characters")
+		// Enforce W3C XML 1.0 Char production so WriteXML never silently rewrites characters to U+FFFD.
+		if !isValidXML10Rune(r) {
+			add(field, "contains forbidden XML 1.0 characters")
 			return
 		}
 	}
 }
 
+func isValidXML10Rune(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		(r >= 0x20 && r <= 0xD7FF) ||
+		(r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
+}
+
 // checkDecimal validates an XSD xs:decimal string (dot decimal separator, no whitespace/exponents).
-// If nonNeg is true, enforces >= 0. If maxFrac >= 0, enforces at most maxFrac digits after '.'.
+// If nonNeg is true, enforces >= 0. If maxFrac >= 0, enforces at most maxFrac significant
+// fractional digits (matching XSD 1.0 xs:fractionDigits, where trailing fractional zeros do not count).
 func checkDecimal(s string, nonNeg bool, maxFrac int) error {
 	if s == "" {
 		return fmt.Errorf("must be a decimal number")
@@ -206,17 +245,13 @@ func checkDecimal(s string, nonNeg bool, maxFrac int) error {
 		return fmt.Errorf("must be a decimal number")
 	}
 	digits := 0
-	dots := 0
-	frac := 0
+	dotPos := -1
 	for ; i < len(s); i++ {
 		c := s[i]
 		if c >= '0' && c <= '9' {
 			digits++
-			if dots == 1 {
-				frac++
-			}
-		} else if c == '.' && dots == 0 {
-			dots = 1
+		} else if c == '.' && dotPos < 0 {
+			dotPos = i
 		} else {
 			return fmt.Errorf("must be a decimal number")
 		}
@@ -224,8 +259,11 @@ func checkDecimal(s string, nonNeg bool, maxFrac int) error {
 	if digits == 0 {
 		return fmt.Errorf("must be a decimal number")
 	}
-	if maxFrac >= 0 && frac > maxFrac {
-		return fmt.Errorf("must have at most %d decimal places", maxFrac)
+	if maxFrac >= 0 && dotPos >= 0 {
+		fracStr := strings.TrimRight(s[dotPos+1:], "0")
+		if len(fracStr) > maxFrac {
+			return fmt.Errorf("must have at most %d decimal places", maxFrac)
+		}
 	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok {

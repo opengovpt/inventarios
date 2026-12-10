@@ -104,8 +104,15 @@ func (s *service) acquireSlot(ctx context.Context) (func(), error) {
 }
 
 func newService(token string, log *slog.Logger) (*service, http.Handler) {
+	return newServiceWithOpts(token, false, log)
+}
+
+func newServiceWithOpts(token string, appMode bool, log *slog.Logger) (*service, http.Handler) {
 	mux := http.NewServeMux()
 	cfg := huma.DefaultConfig("inventariosd", version())
+	if appMode {
+		cfg.DocsPath = ""
+	}
 	cfg.Info.Description = "Local HTTP API (OpenAPI) and MCP server for Portugal's AT Comunicação de Inventários (Portaria n.º 2/2015 v1_02 and Portaria n.º 126/2019 valued v2_01): validate XML/CSV, summarize totals, build compliant files, and convert CSV <-> XML."
 	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		"bearer": {Type: "http", Scheme: "bearer"},
@@ -114,11 +121,12 @@ func newService(token string, log *slog.Logger) (*service, http.Handler) {
 	api := humago.New(mux, cfg)
 
 	s := &service{
-		token:  token,
-		sem:    make(chan struct{}, maxConcurrentOps),
-		mcpSem: make(chan struct{}, maxConcurrentOps),
-		mux:    mux,
-		api:    api,
+		token:   token,
+		appMode: appMode,
+		sem:     make(chan struct{}, maxConcurrentOps),
+		mcpSem:  make(chan struct{}, maxConcurrentOps),
+		mux:     mux,
+		api:     api,
 		mcp: mcp.NewServer(&mcp.Implementation{Name: "inventariosd", Version: version()},
 			&mcp.ServerOptions{Instructions: instructions}),
 		log: log,
@@ -200,10 +208,7 @@ func scrubMCPErrors(next http.Handler) http.Handler {
 				return
 			}
 			if isListenHeader {
-				var env struct {
-					Method string `json:"method"`
-				}
-				if err := json.Unmarshal(raw, &env); err != nil || env.Method != "subscriptions/listen" {
+				if !isExactListenRequest(raw) {
 					http.Error(w, "invalid JSON-RPC request", http.StatusBadRequest)
 					return
 				}
@@ -214,6 +219,30 @@ func scrubMCPErrors(next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r)
 		sw.finish()
 	})
+}
+
+func isExactListenRequest(raw []byte) bool {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return false
+	}
+	methodCount := 0
+	for k := range obj {
+		if strings.EqualFold(k, "method") {
+			if k != "method" {
+				return false
+			}
+			methodCount++
+		}
+	}
+	if methodCount != 1 {
+		return false
+	}
+	var m string
+	if err := json.Unmarshal(obj["method"], &m); err != nil {
+		return false
+	}
+	return m == "subscriptions/listen"
 }
 
 type mcpScrubWriter struct {

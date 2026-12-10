@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"unicode/utf8"
 )
@@ -32,11 +33,15 @@ func ReadCSVMax(r io.Reader, header StockHeader, maxBytes int64) (*StockFile, er
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBytes
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	limit := maxBytes + 1
+	if maxBytes == math.MaxInt64 {
+		limit = math.MaxInt64
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, limit))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMalformedCSV, err)
 	}
-	if int64(len(raw)) > maxBytes {
+	if maxBytes < math.MaxInt64 && int64(len(raw)) > maxBytes {
 		return nil, ErrTooLarge
 	}
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
@@ -160,6 +165,12 @@ func WriteCSV(w io.Writer, sf *StockFile) error {
 				}}
 			}
 		}
+		if sf.Header.FileVersion == Version102 && st.ClosingStockValue != "" {
+			return Problems{{
+				Field:   fmt.Sprintf("stocks[%d].closingStockValue", i),
+				Message: "version 1_02 CSV has 6 columns and cannot represent ClosingStockValue without data loss (use XML or version 2_01)",
+			}}
+		}
 		buf.WriteString(st.ProductCategory)
 		buf.WriteByte(';')
 		buf.WriteString(st.ProductCode)
@@ -194,7 +205,7 @@ func equalCols(got, want []string) bool {
 }
 
 func csvDecimalToCanonical(raw string) (string, error) {
-	s := strings.TrimSpace(raw)
+	s := trimXMLSpace(raw)
 	if s == "" {
 		return "", fmt.Errorf("is empty")
 	}

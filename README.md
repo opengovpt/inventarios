@@ -3,8 +3,8 @@
 A dependency-free Go library (`github.com/opengovpt/inventarios`) and local daemon/app (`inventariosd`) for Portugal's **Comunicação de Inventários** to the Autoridade Tributária e Aduaneira (AT):
 
 - **Portaria n.º 2/2015** (`1_02`, `urn:StockFile:PT_1_02`) — quantity-only stock tables (categories `M`, `P`, `A`, `S`, `T`)
-- **Portaria n.º 126/2019** (`2_01`, `urn:StockFile:PT_2_01`) — valued stock tables (`ClosingStockValue` mandatory, including category `B` biological assets), mandatory for taxpayers required to keep *inventário permanente* for fiscal periods starting on or after 1 January 2026 (filing deadline 31 January 2027)
-- **Both XML and CSV formats** (`;` field separator, `,` decimal separator per Portaria Art. 5.º), with UTF-8, Windows-1252, ISO-8859-1, and ISO-8859-15 decoding, exact rational-arithmetic totals (`math/big.Rat`), and lossless CSV ↔ XML conversion
+- **Portaria n.º 126/2019** (`2_01`, `urn:StockFile:PT_2_01`) — valued stock tables (`ClosingStockValue` mandatory, including category `B` biological assets); originally enacted for fiscal periods starting in 2019 and successively postponed by SEAF dispatches (most recently Despacho SEAF / Lei do OE 2026) to the **2026 fiscal period** (filing deadline **31 January 2027** for taxpayers required to keep *inventário permanente*)
+- **Both XML and CSV formats** (`;` field separator, `,` decimal separator per Portaria Art. 5.º): XML supports UTF-8, Windows-1252, ISO-8859-1, and ISO-8859-15 declarations; CSV supports UTF-8 (with optional BOM) and Windows-1252; exact rational-arithmetic totals (`math/big.Rat`), and safe CSV ↔ XML conversion (refusing to silently drop `1_02` optional values or fields containing `;`/CR/LF when writing CSV)
 
 All operations run locally and never contact AT or transmit data over the internet.
 

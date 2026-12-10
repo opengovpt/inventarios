@@ -187,3 +187,100 @@ func TestValidationAndSecurityDefenses(t *testing.T) {
 		t.Fatal("WriteCSV should refuse semicolon inside ProductDescription")
 	}
 }
+
+func TestAdversarialRegressions(t *testing.T) {
+	// B1: Problem amplification capped at DefaultMaxProblems (1,000) while reporting exact total.
+	big := &inventarios.StockFile{
+		Header: inventarios.StockHeader{
+			FileVersion:           inventarios.Version201,
+			TaxRegistrationNumber: "599999993",
+			FiscalYear:            2026,
+			EndDate:               "2026-12-31",
+		},
+		Stocks: make([]inventarios.Stock, 500),
+	}
+	probs, total := inventarios.CheckLimit(big, inventarios.DefaultMaxProblems)
+	if len(probs) != inventarios.DefaultMaxProblems {
+		t.Fatalf("expected %d capped problems, got %d", inventarios.DefaultMaxProblems, len(probs))
+	}
+	if total <= inventarios.DefaultMaxProblems {
+		t.Fatalf("expected total > %d, got %d", inventarios.DefaultMaxProblems, total)
+	}
+	if sum := inventarios.Summarize(big); sum.Valid {
+		t.Fatal("Summarize should report Valid=false for invalid file")
+	}
+
+	// S1: Unicode whitespace (NBSP) is NOT stripped like ASCII whitespace, and unexpected attrs are rejected.
+	nbspXML := `<?xml version="1.0" encoding="UTF-8"?>
+<StockFile xmlns="urn:StockFile:PT_2_01">
+  <StockHeader>
+    <FileVersion>2_01</FileVersion>
+    <TaxRegistrationNumber>` + "\u00A0599999993" + `</TaxRegistrationNumber>
+    <FiscalYear>2026</FiscalYear>
+    <EndDate>2026-12-31</EndDate>
+    <NoStock>true</NoStock>
+  </StockHeader>
+</StockFile>`
+	sfNBSP, err := inventarios.ReadXML(strings.NewReader(nbspXML))
+	if err != nil {
+		t.Fatalf("ReadXML NBSP: %v", err)
+	}
+	if len(inventarios.Check(sfNBSP)) == 0 {
+		t.Fatal("Check must reject NBSP around NIF because XSD only collapses ASCII whitespace")
+	}
+
+	for name, xmlDoc := range map[string]string{
+		"rootAttr":   `<StockFile xmlns="urn:StockFile:PT_2_01" bad="1"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`,
+		"headerAttr": `<StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader bad="1"><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`,
+		"stockAttr":  `<StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock bad="1"><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>B</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>`,
+	} {
+		if _, err := inventarios.ReadXML(strings.NewReader(xmlDoc)); !errors.Is(err, inventarios.ErrMalformedXML) {
+			t.Fatalf("%s: expected ErrMalformedXML, got %v", name, err)
+		}
+	}
+
+	// Redundant xmlns on child and encoding="utf8" are accepted.
+	redundantNS := `<?xml version="1.0" encoding="utf8"?><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader xmlns="urn:StockFile:PT_2_01"><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`
+	sfRed, err := inventarios.ReadXML(strings.NewReader(redundantNS))
+	if err != nil || len(inventarios.Check(sfRed)) != 0 {
+		t.Fatalf("redundant xmlns + encoding=utf8 should succeed: sf=%+v err=%v", sfRed, err)
+	}
+
+	// S2: 1_02 XML with optional ClosingStockValue refuses lossy CSV conversion; trailing zero 10.120 accepted.
+	sf102Val := &inventarios.StockFile{
+		Header: inventarios.StockHeader{
+			FileVersion:           inventarios.Version102,
+			TaxRegistrationNumber: "599999993",
+			FiscalYear:            2025,
+			EndDate:               "2025-12-31",
+		},
+		Stocks: []inventarios.Stock{{
+			ProductCategory:      inventarios.CategoryMercadorias,
+			ProductCode:          "P1",
+			ProductDescription:   "Item",
+			ProductNumberCode:    "P1",
+			ClosingStockQuantity: "2",
+			UnitOfMeasure:        "UN",
+			ClosingStockValue:    "10.120",
+		}},
+	}
+	if p := inventarios.Check(sf102Val); len(p) != 0 {
+		t.Fatalf("1_02 trailing zero 10.120 should be valid: %v", p)
+	}
+	var csvOut bytes.Buffer
+	if err := inventarios.WriteCSV(&csvOut, sf102Val); err == nil {
+		t.Fatal("WriteCSV must refuse silently dropping 1_02 ClosingStockValue")
+	}
+
+	// S2: U+FFFE and U+FFFF are rejected by Check (forbidden XML 1.0 chars).
+	sfBadChar := sampleValued()
+	sfBadChar.Stocks[0].ProductDescription = "Bad\uFFFEChar"
+	if p := inventarios.Check(sfBadChar); len(p) == 0 {
+		t.Fatal("Check must reject U+FFFE")
+	}
+
+	// MaxInt64 maxBytes must not overflow.
+	if _, err := inventarios.ReadXMLMax(strings.NewReader(redundantNS), 1<<63-1); err != nil {
+		t.Fatalf("ReadXMLMax(MaxInt64) failed: %v", err)
+	}
+}
