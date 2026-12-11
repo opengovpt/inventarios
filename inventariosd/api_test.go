@@ -254,6 +254,50 @@ func TestMCPToolsAndScrubbing(t *testing.T) {
 	if strings.Contains(string(vBody), "1999-01-01-secretNIF") {
 		t.Fatalf("protocol version error leaked caller input: %s", vBody)
 	}
+
+	// Round 2 Blocker 1: large flood of empty "{}" stocks on REST /build-xml, /build-csv, and MCP must
+	// be rejected immediately with a small bounded 422 response and negligible memory.
+	flood := `{"header":{"fileVersion":"2_01","taxRegistrationNumber":"599999993","fiscalYear":2026,"endDate":"2026-12-31"},"stocks":[` +
+		strings.Repeat("{},", 20000) + `{}]}`
+	for _, ep := range []string{"/v1/inventarios/build-xml", "/v1/inventarios/build-csv"} {
+		fReq, _ := http.NewRequest(http.MethodPost, srv.URL+ep, strings.NewReader(flood))
+		fReq.Header.Set("Authorization", "Bearer "+testToken)
+		fReq.Header.Set("Content-Type", "application/json")
+		fRes, err := http.DefaultClient.Do(fReq)
+		if err != nil {
+			t.Fatalf("%s flood request failed: %v", ep, err)
+		}
+		fBody, _ := io.ReadAll(fRes.Body)
+		fRes.Body.Close()
+		if fRes.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("%s flood want 422, got %d: %s", ep, fRes.StatusCode, fBody)
+		}
+		if len(fBody) > 4096 {
+			t.Fatalf("%s flood response too large: %d bytes", ep, len(fBody))
+		}
+	}
+	emptyStocks := make([]map[string]any, 200)
+	for i := range emptyStocks {
+		emptyStocks[i] = map[string]any{}
+	}
+	mcpRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "inventarios_build_xml",
+		Arguments: map[string]any{
+			"header": map[string]any{
+				"fileVersion":           "2_01",
+				"taxRegistrationNumber": "599999993",
+				"fiscalYear":            2026,
+				"endDate":               "2026-12-31",
+			},
+			"stocks": emptyStocks,
+		},
+	})
+	if err != nil {
+		t.Fatalf("MCP flood CallTool err: %v", err)
+	}
+	if !mcpRes.IsError {
+		t.Fatalf("MCP flood expected isError=true")
+	}
 }
 
 func TestScrubMCPErrorsStreamingSSEAnd32022(t *testing.T) {

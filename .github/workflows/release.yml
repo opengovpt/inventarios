@@ -20,7 +20,7 @@ jobs:
           go-version: '1.26.x'
           cache: false
       - name: Verify inventariosd/go.mod has no replace directive
-        run: '! grep -Eq "^replace[[:space:]]" inventariosd/go.mod'
+        run: test -z "$(go mod edit -json inventariosd/go.mod | grep '"Replace"')"
       - run: go vet ./... && go test -count=1 ./...
       - working-directory: inventariosd
         run: go vet ./... && go test -count=1 ./...

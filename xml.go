@@ -30,7 +30,16 @@ func isAllXMLSpace(b []byte) bool {
 
 func hasForbiddenAttrs(attrs []xml.Attr, allowXSI bool) bool {
 	for _, a := range attrs {
-		if (a.Name.Space == "" && a.Name.Local == "xmlns") || a.Name.Space == "xmlns" {
+		if a.Name.Space == "" && a.Name.Local == "xmlns" {
+			continue
+		}
+		if a.Name.Space == "xmlns" {
+			// Reject illegal XML Namespaces 1.0 bindings (empty URI, literal "xmlns", or
+			// the reserved xmlns URI) so a prefixed attribute can never spoof Space=="xmlns"
+			// or Space=="" Local=="xmlns" in Go's encoding/xml.
+			if a.Value == "" || a.Value == "xmlns" || a.Value == "http://www.w3.org/2000/xmlns/" {
+				return true
+			}
 			continue
 		}
 		if allowXSI && a.Name.Space == xmlSchemaInstanceNS &&
@@ -40,6 +49,108 @@ func hasForbiddenAttrs(attrs []xml.Attr, allowXSI bool) bool {
 		return true
 	}
 	return false
+}
+
+// checkXML10Raw enforces XML 1.0 well-formedness rules that Go's encoding/xml relaxes:
+// (1) no raw invalid XML 1.0 runes, (2) no numeric character references to surrogates
+// (&#xD800;..&#xDFFF;) or forbidden XML 1.0 code points (&#0;, &#xFFFE;, &#xFFFF;) which
+// Go's decoder would silently convert to U+FFFD, and (3) no oversized start tags (> 64 KiB).
+func checkXML10Raw(b []byte) error {
+	const maxTagBytes = 64 << 10
+	n := len(b)
+	for i := 0; i < n; {
+		c := b[i]
+		if c < 0x80 {
+			if c == '&' && i+3 < n && b[i+1] == '#' {
+				j := i + 2
+				base := 10
+				if j < n && (b[j] == 'x' || b[j] == 'X') {
+					base = 16
+					j++
+				}
+				startNum := j
+				var val uint64
+				overflow := false
+				for j < n && b[j] != ';' {
+					ch := b[j]
+					var d uint64
+					switch {
+					case ch >= '0' && ch <= '9':
+						d = uint64(ch - '0')
+					case base == 16 && ch >= 'a' && ch <= 'f':
+						d = uint64(ch-'a') + 10
+					case base == 16 && ch >= 'A' && ch <= 'F':
+						d = uint64(ch-'A') + 10
+					default:
+						return fmt.Errorf("%w: invalid numeric character reference", ErrMalformedXML)
+					}
+					if val <= 0x10FFFF {
+						val = val*uint64(base) + d
+						if val > 0x10FFFF {
+							overflow = true
+						}
+					}
+					j++
+				}
+				if j >= n || b[j] != ';' || j == startNum || overflow || !isValidXML10Rune(rune(val)) {
+					return fmt.Errorf("%w: forbidden XML 1.0 numeric character reference", ErrMalformedXML)
+				}
+				i = j + 1
+				continue
+			}
+			if c == '<' {
+				if i+4 <= n && bytes.Equal(b[i:i+4], []byte("<!--")) {
+					end := bytes.Index(b[i+4:], []byte("-->"))
+					if end < 0 {
+						return fmt.Errorf("%w: unterminated XML comment", ErrMalformedXML)
+					}
+					i += 4 + end + 3
+					continue
+				}
+				if i+9 <= n && bytes.Equal(b[i:i+9], []byte("<![CDATA[")) {
+					end := bytes.Index(b[i+9:], []byte("]]>"))
+					if end < 0 {
+						return fmt.Errorf("%w: unterminated CDATA section", ErrMalformedXML)
+					}
+					i += 9 + end + 3
+					continue
+				}
+				tagStart := i
+				var quote byte
+				j := i + 1
+				for j < n {
+					ch := b[j]
+					if quote != 0 {
+						if ch == quote {
+							quote = 0
+						}
+					} else if ch == '"' || ch == '\'' {
+						quote = ch
+					} else if ch == '>' {
+						break
+					}
+					if j-tagStart > maxTagBytes {
+						return fmt.Errorf("%w: XML tag exceeds maximum length", ErrMalformedXML)
+					}
+					j++
+				}
+			}
+			if !isValidXML10Rune(rune(c)) {
+				return fmt.Errorf("%w: forbidden XML 1.0 control character", ErrMalformedXML)
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && sz == 1 {
+			return fmt.Errorf("%w: invalid UTF-8 byte sequence", ErrMalformedXML)
+		}
+		if !isValidXML10Rune(r) {
+			return fmt.Errorf("%w: forbidden XML 1.0 character", ErrMalformedXML)
+		}
+		i += sz
+	}
+	return nil
 }
 
 // ReadXML parses an AT Comunicação de Inventários XML document (v1_02 or v2_01)
@@ -69,12 +180,16 @@ func ReadXMLMax(r io.Reader, maxBytes int64) (*StockFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkXML10Raw(utf8Bytes); err != nil {
+		return nil, err
+	}
 
 	dec := xml.NewDecoder(bytes.NewReader(utf8Bytes))
 	dec.Strict = true
 	dec.Entity = map[string]string{} // disable custom entity expansion
 
 	var root xml.StartElement
+	seenProlog := false
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -84,17 +199,24 @@ func ReadXMLMax(r io.Reader, maxBytes int64) (*StockFile, error) {
 			return nil, fmt.Errorf("%w: invalid XML syntax", ErrMalformedXML)
 		}
 		switch t := tok.(type) {
-		case xml.ProcInst, xml.Comment:
-			continue
+		case xml.ProcInst:
+			if strings.EqualFold(t.Target, "xml") && seenProlog {
+				return nil, fmt.Errorf("%w: XML declaration is only allowed at the start of the document", ErrMalformedXML)
+			}
+			seenProlog = true
+		case xml.Comment:
+			seenProlog = true
 		case xml.CharData:
 			if !isAllXMLSpace(t) {
 				return nil, fmt.Errorf("%w: unexpected text before root element", ErrMalformedXML)
 			}
+			seenProlog = true
 		case xml.Directive:
 			upper := strings.ToUpper(string(t))
 			if strings.Contains(upper, "DOCTYPE") || strings.Contains(upper, "ENTITY") {
 				return nil, fmt.Errorf("%w: DOCTYPE and ENTITY declarations are forbidden", ErrMalformedXML)
 			}
+			seenProlog = true
 		case xml.StartElement:
 			root = t
 			goto parsedRoot
@@ -141,7 +263,7 @@ parsedRoot:
 			if t.Name.Space != root.Name.Space {
 				return nil, fmt.Errorf("%w: element namespace mismatch", ErrMalformedXML)
 			}
-			if hasForbiddenAttrs(t.Attr, false) {
+			if hasForbiddenAttrs(t.Attr, true) {
 				return nil, fmt.Errorf("%w: unexpected attribute on %s", ErrMalformedXML, t.Name.Local)
 			}
 			switch t.Name.Local {
@@ -229,7 +351,7 @@ func decodeStockHeader(dec *xml.Decoder, ns string) (StockHeader, error) {
 			if t.Name.Space != ns {
 				return h, fmt.Errorf("%w: StockHeader child namespace mismatch", ErrMalformedXML)
 			}
-			if hasForbiddenAttrs(t.Attr, false) {
+			if hasForbiddenAttrs(t.Attr, true) {
 				return h, fmt.Errorf("%w: unexpected attribute on StockHeader child", ErrMalformedXML)
 			}
 			order := -1
@@ -294,6 +416,19 @@ func decodeStockItem(dec *xml.Decoder, ns string) (Stock, error) {
 		}
 		switch t := tok.(type) {
 		case xml.EndElement:
+			reqCount := 6
+			if ns == Namespace201 {
+				reqCount = 7
+			}
+			for i := 0; i < reqCount; i++ {
+				if !seen[i] {
+					names := []string{
+						"ProductCategory", "ProductCode", "ProductDescription",
+						"ProductNumberCode", "ClosingStockQuantity", "UnitOfMeasure", "ClosingStockValue",
+					}
+					return st, fmt.Errorf("%w: missing Stock.%s", ErrMalformedXML, names[i])
+				}
+			}
 			return st, nil
 		case xml.Comment:
 			continue
@@ -307,7 +442,7 @@ func decodeStockItem(dec *xml.Decoder, ns string) (Stock, error) {
 			if t.Name.Space != ns {
 				return st, fmt.Errorf("%w: Stock child namespace mismatch", ErrMalformedXML)
 			}
-			if hasForbiddenAttrs(t.Attr, false) {
+			if hasForbiddenAttrs(t.Attr, true) {
 				return st, fmt.Errorf("%w: unexpected attribute on Stock child", ErrMalformedXML)
 			}
 			order := -1
@@ -352,7 +487,11 @@ func decodeStockItem(dec *xml.Decoder, ns string) (Stock, error) {
 			case 5:
 				st.UnitOfMeasure = val
 			case 6:
-				st.ClosingStockValue = trimXMLSpace(val)
+				v := trimXMLSpace(val)
+				if v == "" {
+					return st, fmt.Errorf("%w: ClosingStockValue element is empty", ErrMalformedXML)
+				}
+				st.ClosingStockValue = v
 			}
 		}
 	}
@@ -431,6 +570,13 @@ func writeElem(buf *bytes.Buffer, indent, name, val string) {
 // ISO-8859-1, or ISO-8859-15 into strict UTF-8 and normalizes the XML declaration.
 func decodeXMLCharset(raw []byte) ([]byte, error) {
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	// XML 1.0: <?xml ...?> declaration is ONLY allowed at byte 0 (after optional BOM), never after whitespace.
+	if len(raw) > 0 && !bytes.HasPrefix(raw, []byte("<?xml")) {
+		trimmed := bytes.TrimLeft(raw, " \t\r\n")
+		if len(trimmed) >= 5 && strings.EqualFold(string(trimmed[:5]), "<?xml") {
+			return nil, fmt.Errorf("%w: XML declaration is only allowed at the start of the document", ErrMalformedXML)
+		}
+	}
 	enc := detectXMLEncoding(raw)
 	norm := strings.ToLower(strings.TrimSpace(enc))
 	switch norm {
@@ -466,7 +612,7 @@ func detectXMLEncoding(raw []byte) string {
 	if len(head) > 256 {
 		head = head[:256]
 	}
-	s := strings.TrimSpace(string(head))
+	s := string(head)
 	if !strings.HasPrefix(s, "<?xml") {
 		return ""
 	}
@@ -500,8 +646,7 @@ func detectXMLEncoding(raw []byte) string {
 }
 
 func rewriteEncodingDecl(utf8Bytes []byte) []byte {
-	trimmed := bytes.TrimSpace(utf8Bytes)
-	if !bytes.HasPrefix(trimmed, []byte("<?xml")) {
+	if !bytes.HasPrefix(utf8Bytes, []byte("<?xml")) {
 		return utf8Bytes
 	}
 	end := bytes.Index(utf8Bytes, []byte("?>"))

@@ -111,7 +111,7 @@ func ReadCSVMax(r io.Reader, header StockHeader, maxBytes int64) (*StockFile, er
 			return nil, fmt.Errorf("%w: line %d ClosingStockQuantity: %v", ErrMalformedCSV, rowIdx+1, err)
 		}
 		item := Stock{
-			ProductCategory:      strings.TrimSpace(fields[0]),
+			ProductCategory:      trimXMLSpace(fields[0]),
 			ProductCode:          fields[1],
 			ProductDescription:   fields[2],
 			ProductNumberCode:    fields[3],

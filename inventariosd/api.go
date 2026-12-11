@@ -48,6 +48,10 @@ func init() {
 	huma.DefaultArrayNullable = false
 	newError := huma.NewError
 	huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
+		const maxErrDetails = 100
+		if len(errs) > maxErrDetails {
+			errs = errs[:maxErrDetails]
+		}
 		for i, e := range errs {
 			var d *huma.ErrorDetail
 			if errors.As(e, &d) {
@@ -174,9 +178,142 @@ func (s *service) limitConcurrency(next http.Handler) http.Handler {
 				return
 			}
 			defer release()
+			// Enforce a per-request 60s write deadline on all heavy/non-listen routes (including
+			// slow/non-reading clients and untagged listen streams without Mcp-Method) while
+			// keeping verified SEP-2575 subscriptions/listen SSE streams long-lived.
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+			defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+			if r.URL.Path == "/v1/inventarios/build-xml" || r.URL.Path == "/v1/inventarios/build-csv" {
+				if !s.guardBuildJSONRequest(w, r) {
+					return
+				}
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+const (
+	maxBuildJSONStocks        = 50000
+	maxBuildJSONInvalidStocks = 50
+	maxBuildJSONContainers    = 60000
+)
+
+// guardBuildJSONRequest pre-validates build-xml / build-csv JSON bodies before Huma decodes
+// them into map[string]any so a 16 MiB flood of empty "{}" stock entries cannot amplify into
+// millions of Huma ErrorDetails and multi-gigabyte RAM/response spikes.
+func (s *service) guardBuildJSONRequest(w http.ResponseWriter, r *http.Request) bool {
+	if r.Body == nil {
+		return true
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return false
+	}
+	if int64(len(raw)) > maxBody {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_, _ = w.Write([]byte(`{"title":"Request Entity Too Large","status":413,"detail":"request body exceeds maximum allowed size"}`))
+		return false
+	}
+	if err := checkBuildJSONFlood(raw); err != nil {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"title":  "Unprocessable Entity",
+			"status": http.StatusUnprocessableEntity,
+			"detail": err.Error(),
+		})
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return true
+}
+
+func checkBuildJSONFlood(raw []byte) error {
+	// Fast O(n) zero-allocation check on total JSON container count.
+	inStr := false
+	esc := false
+	containers := 0
+	for _, c := range raw {
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+		} else if c == '{' || c == '[' {
+			containers++
+			if containers > maxBuildJSONContainers {
+				return errors.New("inventory JSON exceeds maximum object/array limit (50,000 items); use XML/CSV upload or inventariosd convert")
+			}
+		}
+	}
+	// Stream-scan top-level "stocks" array one item at a time and abort early once
+	// maxBuildJSONInvalidStocks items are missing required fields or malformed.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil // let Huma report syntax error cleanly
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil
+	}
+	reqKeys := []string{"productCategory", "productCode", "productDescription", "productNumberCode", "closingStockQuantity", "unitOfMeasure"}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, _ := kt.(string)
+		if !strings.EqualFold(key, "stocks") {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return nil
+			}
+			continue
+		}
+		at, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		if d, ok := at.(json.Delim); !ok || d != '[' {
+			return nil
+		}
+		count := 0
+		invalid := 0
+		for dec.More() {
+			count++
+			if count > maxBuildJSONStocks {
+				return errors.New("stocks exceeds maximum JSON build limit (50,000 items); use XML/CSV upload or inventariosd convert")
+			}
+			var item map[string]json.RawMessage
+			if err := dec.Decode(&item); err != nil {
+				invalid++
+			} else {
+				for _, rk := range reqKeys {
+					if _, present := item[rk]; !present {
+						invalid++
+						break
+					}
+				}
+			}
+			if invalid > maxBuildJSONInvalidStocks {
+				return errors.New("validation failed: too many invalid stock items (at least 50 items missing required fields)")
+			}
+		}
+		_, _ = dec.Token() // closing ']'
+	}
+	return nil
 }
 
 // scrubMCPErrors enforces mcpMaxBody (or mcpListenMaxBody + method check for subscriptions/listen)
@@ -312,6 +449,10 @@ func (sw *mcpScrubWriter) Flush() {
 			f.Flush()
 		}
 	}
+}
+
+func (sw *mcpScrubWriter) Unwrap() http.ResponseWriter {
+	return sw.dst
 }
 
 func (sw *mcpScrubWriter) finish() {
@@ -536,6 +677,10 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func bearerToken(hdr string) string {
 	const prefix = "bearer "
 	if len(hdr) < len(prefix) || !strings.EqualFold(hdr[:len(prefix)], prefix) {
@@ -603,6 +748,9 @@ func add[I, O any](s *service, op huma.Operation, run func(context.Context, *I) 
 		}
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage("{}")
+		}
+		if err := checkBuildJSONFlood(args); err != nil {
+			return toolError(huma.Error422UnprocessableEntity(err.Error())), nil
 		}
 		var raw any
 		if err := json.Unmarshal(args, &raw); err != nil {

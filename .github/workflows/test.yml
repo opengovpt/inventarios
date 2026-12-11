@@ -67,7 +67,7 @@ jobs:
             -o /tmp/Stock_2_01.xsd
           printf '%s\n' \
             '51621caee39ab4d76fb9cf1b26294fb1399fa761e1fe047524b546e800459392  /tmp/Stock_1_2.xsd' \
-            '7b83df773d8adb2e04f2846a8e862ef981731b90c98b60df6c0ff1b449f3192e  /tmp/Stock_2_01.xsd' \
+            'f7d4dbffe96b52a6895844f14f62d934d52374100094781783634f77e8093e7c  /tmp/Stock_2_01.xsd' \
             | sha256sum -c -
       - name: Run XSD conformance tests
         env:

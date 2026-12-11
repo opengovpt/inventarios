@@ -283,4 +283,42 @@ func TestAdversarialRegressions(t *testing.T) {
 	if _, err := inventarios.ReadXMLMax(strings.NewReader(redundantNS), 1<<63-1); err != nil {
 		t.Fatalf("ReadXMLMax(MaxInt64) failed: %v", err)
 	}
+
+	// Round 2 differential XSD cases:
+	// - xmlns:p="xmlns" p:evil="1" on root, Stock, leaf
+	// - xmlns:p="" p:xmlns="urn:x"
+	// - empty/whitespace <ClosingStockValue/> in 1_02
+	// - leading whitespace before <?xml
+	// - surrogate numeric char refs &#xD800; / &#xD83D;&#xDE00;
+	// - empty <Stock/> missing mandatory children (prevents memory amplification)
+	badCases := map[string]string{
+		"xmlns-spoof-root":   `<StockFile xmlns="urn:StockFile:PT_2_01" xmlns:p="xmlns" p:evil="1"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`,
+		"xmlns-spoof-stock":  `<StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock xmlns:p="xmlns" p:evil="1"><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>B</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>`,
+		"xmlns-spoof-leaf":   `<StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory xmlns:p="xmlns" p:evil="1">M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>B</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>`,
+		"xmlns-empty-prefix": `<StockFile xmlns="urn:StockFile:PT_2_01" xmlns:p="" p:xmlns="urn:x"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`,
+		"empty-val-102":      `<StockFile xmlns="urn:StockFile:PT_1_02"><StockHeader><FileVersion>1_02</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2025</FiscalYear><EndDate>2025-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>B</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue/></Stock></StockFile>`,
+		"ws-val-102":         `<StockFile xmlns="urn:StockFile:PT_1_02"><StockHeader><FileVersion>1_02</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2025</FiscalYear><EndDate>2025-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>B</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>   </ClosingStockValue></Stock></StockFile>`,
+		"ws-before-decl":     " <?xml version=\"1.0\" encoding=\"UTF-8\"?><StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>",
+		"nl-before-decl":     "\n<?xml version=\"1.0\" encoding=\"UTF-8\"?><StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>",
+		"surrogate-d800":     `<StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>Bad&#xD800;Char</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>`,
+		"surrogate-pair":     `<StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>&#xD83D;&#xDE00;</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>`,
+		"empty-stock-elem":   `<StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock/></StockFile>`,
+	}
+	for name, xmlDoc := range badCases {
+		if _, err := inventarios.ReadXML(strings.NewReader(xmlDoc)); !errors.Is(err, inventarios.ErrMalformedXML) {
+			t.Fatalf("%s: expected ErrMalformedXML, got %v", name, err)
+		}
+	}
+
+	// CSV ProductCategory must not strip Unicode NBSP (only ASCII whitespace).
+	nbspCSV := "ProductCategory;ProductCode;ProductDescription;ProductNumberCode;ClosingStockQuantity;UnitOfMeasure;ClosingStockValue\n\u00A0M;P1;Item;P1;1;UN;10,00\n"
+	sfCSV, err := inventarios.ReadCSV(strings.NewReader(nbspCSV), inventarios.StockHeader{
+		TaxRegistrationNumber: "599999993", FiscalYear: 2026, EndDate: "2026-12-31",
+	})
+	if err != nil {
+		t.Fatalf("ReadCSV NBSP: %v", err)
+	}
+	if len(inventarios.Check(sfCSV)) == 0 {
+		t.Fatal("Check must reject NBSP-prefixed ProductCategory in CSV")
+	}
 }
