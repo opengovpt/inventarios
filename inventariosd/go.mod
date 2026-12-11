@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/danielgtaylor/huma/v2 v2.40.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	github.com/opengovpt/inventarios v0.0.0
+	github.com/opengovpt/inventarios v0.1.0
 )
 
 require (
@@ -18,5 +18,3 @@ require (
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 )
-
-replace github.com/opengovpt/inventarios => ..
