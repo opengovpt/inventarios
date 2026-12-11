@@ -51,10 +51,12 @@ func hasForbiddenAttrs(attrs []xml.Attr, allowXSI bool) bool {
 		if a.Name.Space == "xmlns" {
 			// Reject illegal XML Namespaces 1.0 bindings:
 			// - empty URI, literal "xmlns", or reserved xmlns URI
+			// - non-NCName prefix (e.g. xmlns:1, xmlns:-, xmlns:a:b)
 			// - redeclaring reserved prefix "xmlns"
 			// - binding "xml" to any URI other than http://www.w3.org/XML/1998/namespace
 			//   or binding another prefix to http://www.w3.org/XML/1998/namespace
 			if a.Value == "" || a.Value == "xmlns" || a.Value == "http://www.w3.org/2000/xmlns/" ||
+				!isValidXMLNCName(a.Name.Local) ||
 				a.Name.Local == "xmlns" ||
 				(a.Name.Local == "xml") != (a.Value == "http://www.w3.org/XML/1998/namespace") {
 				return true
@@ -90,6 +92,24 @@ func isXMLNCNameChar(r rune) bool {
 		return (r >= '0' && r <= '9') || r == '-' || r == '.'
 	}
 	return r == 0xB7 || (r >= 0x0300 && r <= 0x036F) || (r >= 0x203F && r <= 0x2040)
+}
+
+func isValidXMLNCName(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, sz := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError || !isXMLNCNameStart(r) {
+		return false
+	}
+	for i := sz; i < len(s); {
+		r, sz = utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError || !isXMLNCNameChar(r) {
+			return false
+		}
+		i += sz
+	}
+	return true
 }
 
 func validateRawPI(pi []byte, atDocStart bool) error {
@@ -190,7 +210,9 @@ func parseXML10CharRef(b []byte, i int) (int, error) {
 func checkXML10Raw(b []byte) error {
 	n := len(b)
 	inTag := false
+	tagIsClose := false
 	tagStart := 0
+	depth := 0
 	var quote byte
 
 	for i := 0; i < n; {
@@ -238,7 +260,15 @@ func checkXML10Raw(b []byte) error {
 					continue
 				}
 				if c == '>' {
+					if tagIsClose {
+						if depth > 0 {
+							depth--
+						}
+					} else if !(i > tagStart+1 && b[i-1] == '/') {
+						depth++
+					}
 					inTag = false
+					tagIsClose = false
 					i++
 					continue
 				}
@@ -264,13 +294,18 @@ func checkXML10Raw(b []byte) error {
 
 		c := b[i]
 		if c < 0x80 {
-			if c == '&' && i+2 < n && b[i+1] == '#' {
-				next, err := parseXML10CharRef(b, i)
-				if err != nil {
-					return err
+			if c == '&' {
+				if depth == 0 {
+					return fmt.Errorf("%w: character or entity reference outside root element", ErrMalformedXML)
 				}
-				i = next
-				continue
+				if i+2 < n && b[i+1] == '#' {
+					next, err := parseXML10CharRef(b, i)
+					if err != nil {
+						return err
+					}
+					i = next
+					continue
+				}
 			}
 			if c == '<' {
 				if i+2 <= n && b[i+1] == '?' {
@@ -300,6 +335,9 @@ func checkXML10Raw(b []byte) error {
 					continue
 				}
 				if i+9 <= n && bytes.Equal(b[i:i+9], []byte("<![CDATA[")) {
+					if depth < 3 {
+						return fmt.Errorf("%w: CDATA section is only allowed inside leaf text elements", ErrMalformedXML)
+					}
 					end := bytes.Index(b[i+9:], []byte("]]>"))
 					if end < 0 {
 						return fmt.Errorf("%w: unterminated CDATA section", ErrMalformedXML)
@@ -314,6 +352,7 @@ func checkXML10Raw(b []byte) error {
 					return fmt.Errorf("%w: XML directives and DTD declarations are forbidden", ErrMalformedXML)
 				}
 				inTag = true
+				tagIsClose = i+1 < n && b[i+1] == '/'
 				tagStart = i
 				quote = 0
 				i++
@@ -488,7 +527,7 @@ afterRoot:
 			return nil, fmt.Errorf("%w: trailing garbage after StockFile", ErrMalformedXML)
 		}
 		switch t := tok.(type) {
-		case xml.Comment:
+		case xml.Comment, xml.ProcInst:
 			continue
 		case xml.CharData:
 			if !isAllXMLSpace(t) {
