@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/opengovpt/inventarios"
 )
@@ -320,5 +321,49 @@ func TestAdversarialRegressions(t *testing.T) {
 	}
 	if len(inventarios.Check(sfCSV)) == 0 {
 		t.Fatal("Check must reject NBSP-prefixed ProductCategory in CSV")
+	}
+}
+
+func TestRound3AdversarialXMLHardening(t *testing.T) {
+	// R3-B2: 256 KiB run of '<' inside/before tags must run in O(N) (< 500 ms), never O(N*maxTagBytes).
+	flood := "<StockFile xmlns=\"urn:StockFile:PT_2_01\">" + strings.Repeat(strings.Repeat("<", 60000)+">", 4) + "</StockFile>"
+	start := time.Now()
+	if _, err := inventarios.ReadXML(strings.NewReader(flood)); !errors.Is(err, inventarios.ErrMalformedXML) {
+		t.Fatalf("expected ErrMalformedXML on <-flood, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("checkXML10Raw took %v on 240 KiB <-flood (possible quadratic regression)", elapsed)
+	}
+
+	// R3-B3 & R3-N1: forbidden runes inside comments/CDATA, malformed XML declarations,
+	// and reserved xml/xmlns prefix bindings.
+	badCases := map[string][]byte{
+		"comment-nul":          []byte("<StockFile xmlns=\"urn:StockFile:PT_2_01\"><!-- bad\x00comment --><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>"),
+		"comment-ctrl":         []byte("<StockFile xmlns=\"urn:StockFile:PT_2_01\"><!-- bad\x01comment --><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>"),
+		"comment-fffe":         []byte("<StockFile xmlns=\"urn:StockFile:PT_2_01\"><!-- bad\uFFFEcomment --><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>"),
+		"comment-double-dash":  []byte("<StockFile xmlns=\"urn:StockFile:PT_2_01\"><!-- a--b --><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>"),
+		"cdata-fffe":           []byte("<StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription><![CDATA[x\uFFFEy]]></ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>"),
+		"decl-missing-version": []byte(`<?xml encoding="windows-1252"?><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"decl-bogus-attr":      []byte(`<?xml version="1.0" encoding="windows-1252" bogus="1"?><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"decl-wrong-order":     []byte(`<?xml version="1.0" standalone="yes" encoding="windows-1252"?><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"decl-uppercase":       []byte(`<?XML version="1.0" encoding="UTF-8"?><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"xmlns-rebind-xmlns":   []byte(`<StockFile xmlns="urn:StockFile:PT_2_01" xmlns:xmlns="urn:x"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"xmlns-rebind-xml":     []byte(`<StockFile xmlns="urn:StockFile:PT_2_01" xmlns:xml="urn:wrong"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"xmlns-steal-xml-uri":  []byte(`<StockFile xmlns="urn:StockFile:PT_2_01" xmlns:p="http://www.w3.org/XML/1998/namespace"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+	}
+	for name, raw := range badCases {
+		if _, err := inventarios.ReadXML(bytes.NewReader(raw)); !errors.Is(err, inventarios.ErrMalformedXML) {
+			t.Fatalf("%s: expected ErrMalformedXML, got %v", name, err)
+		}
+	}
+
+	// Valid Windows-1252 XML with standalone="yes" still decodes cleanly.
+	validWin1252 := []byte("<?xml version=\"1.0\" encoding=\"Windows-1252\" standalone=\"yes\"?>\n<StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>Caf\xe9</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>")
+	sf, err := inventarios.ReadXML(bytes.NewReader(validWin1252))
+	if err != nil {
+		t.Fatalf("valid Windows-1252 with standalone failed: %v", err)
+	}
+	if len(sf.Stocks) != 1 || sf.Stocks[0].ProductDescription != "Café" {
+		t.Fatalf("unexpected decoded stock: %+v", sf.Stocks)
 	}
 }

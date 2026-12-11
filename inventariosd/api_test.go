@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -297,6 +298,63 @@ func TestMCPToolsAndScrubbing(t *testing.T) {
 	}
 	if !mcpRes.IsError {
 		t.Fatalf("MCP flood expected isError=true")
+	}
+
+	// R3-B1: Duplicate "stocks" bypass (first non-array, second giant scalar array)
+	// and unbounded scalar property floods on both build and non-build routes must
+	// reject fast with 422 and tiny (<4 KiB) responses.
+	dupStocks := `{"header":{"fileVersion":"2_01","taxRegistrationNumber":"599999993","fiscalYear":2026,"endDate":"2026-12-31"},"stocks":1,"stocks":[` + strings.Repeat("0,", 100000) + `0]}`
+	dupReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/inventarios/build-xml", strings.NewReader(dupStocks))
+	dupReq.Header.Set("Authorization", "Bearer "+testToken)
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupResp, err := http.DefaultClient.Do(dupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupBody, _ := io.ReadAll(dupResp.Body)
+	dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusUnprocessableEntity || len(dupBody) >= 4096 {
+		t.Fatalf("duplicate stocks bypass: status=%d len=%d body=%s", dupResp.StatusCode, len(dupBody), dupBody)
+	}
+
+	var propBuf strings.Builder
+	propBuf.WriteByte('{')
+	for i := 0; i < 50000; i++ {
+		if i > 0 {
+			propBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&propBuf, `"k%d":1`, i)
+	}
+	propBuf.WriteByte('}')
+	scalarFlood := propBuf.String()
+	for _, ep := range []string{"/v1/inventarios/build-xml", "/v1/inventarios/validate"} {
+		pReq, _ := http.NewRequest(http.MethodPost, srv.URL+ep, strings.NewReader(scalarFlood))
+		pReq.Header.Set("Authorization", "Bearer "+testToken)
+		pReq.Header.Set("Content-Type", "application/json")
+		pResp, err := http.DefaultClient.Do(pReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pBody, _ := io.ReadAll(pResp.Body)
+		pResp.Body.Close()
+		if pResp.StatusCode != http.StatusUnprocessableEntity || len(pBody) >= 4096 {
+			t.Fatalf("scalar property flood on %s: status=%d len=%d", ep, pResp.StatusCode, len(pBody))
+		}
+	}
+
+	// Normal 50-item empty "{}" stocks error response stays < 4 KiB (maxErrDetails=25).
+	fifty := `{"header":{"fileVersion":"2_01","taxRegistrationNumber":"599999993","fiscalYear":2026,"endDate":"2026-12-31"},"stocks":[` + strings.Repeat("{},", 49) + `{}]}`
+	fReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/inventarios/build-xml", strings.NewReader(fifty))
+	fReq.Header.Set("Authorization", "Bearer "+testToken)
+	fReq.Header.Set("Content-Type", "application/json")
+	fResp, err := http.DefaultClient.Do(fReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fBody, _ := io.ReadAll(fResp.Body)
+	fResp.Body.Close()
+	if fResp.StatusCode != http.StatusUnprocessableEntity || len(fBody) >= 4096 {
+		t.Fatalf("50-item empty stocks: status=%d len=%d", fResp.StatusCode, len(fBody))
 	}
 }
 
