@@ -367,3 +367,38 @@ func TestRound3AdversarialXMLHardening(t *testing.T) {
 		t.Fatalf("unexpected decoded stock: %+v", sf.Stocks)
 	}
 }
+
+func TestRound4AdversarialXMLWellFormedness(t *testing.T) {
+	// R4-B1 & R4-B2 & R4-N1: all must fail with ErrMalformedXML matching xmllint rc=4.
+	hugeAttr := strings.Repeat("x", 70000)
+	badCases := map[string][]byte{
+		"enc-ws-win1252":   []byte(`<?xml version="1.0" encoding=" windows-1252 "?><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"enc-ws-utf8":      []byte(`<?xml version="1.0" encoding=" utf8 "?><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"bom-win1252":      []byte("\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"windows-1252\"?><StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>Caf\xe9</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>"),
+		"prolog-directive": []byte(`<!FOO><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"dup-xmlns":        []byte(`<StockFile xmlns="urn:wrong" xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"dup-xmlns-prefix": []byte(`<StockFile xmlns="urn:StockFile:PT_2_01" xmlns:a="urn:1" xmlns:a="urn:2"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"no-ws-attrs":      []byte(`<StockFile xmlns="urn:StockFile:PT_2_01"xmlns:a="urn:1"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"no-ws-pi-target":  []byte(`<?pi"foo"?><StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"pi-quote-desync":  []byte(`<?p '?><StockFile xmlns:z='>' xmlns="urn:StockFile:PT_2_01" xmlns:big="` + hugeAttr + `"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>`),
+		"upper-hex-ref":    []byte(`<StockFile xmlns="urn:StockFile:PT_2_01"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>false</NoStock></StockHeader><Stock><ProductCategory>M</ProductCategory><ProductCode>A</ProductCode><ProductDescription>&#X41;</ProductDescription><ProductNumberCode>C</ProductNumberCode><ClosingStockQuantity>1</ClosingStockQuantity><UnitOfMeasure>UN</UnitOfMeasure><ClosingStockValue>1.00</ClosingStockValue></Stock></StockFile>`),
+	}
+	for name, raw := range badCases {
+		if _, err := inventarios.ReadXML(bytes.NewReader(raw)); !errors.Is(err, inventarios.ErrMalformedXML) {
+			t.Fatalf("%s: expected ErrMalformedXML, got %v", name, err)
+		}
+	}
+
+	// R4-B2 & R4-N2: valid XML 1.0 PIs with '<' or unpaired quotes, and >512B whitespace XMLDecl must pass!
+	goodCases := map[string][]byte{
+		"pi-lt":           []byte("<?pi a < b ?>\n<StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>"),
+		"pi-apostrophe":   []byte("<?note Don't forget?>\n<StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile><!-- " + hugeAttr + " -->"),
+		"decl-long-ws":    []byte("<?xml version=\"1.0\"" + strings.Repeat(" ", 600) + "encoding=\"UTF-8\"?>\n<StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>"),
+		"ws-before-style": []byte("\n<?xml-stylesheet type=\"text/xsl\" href=\"x.xsl\"?>\n<StockFile xmlns=\"urn:StockFile:PT_2_01\"><StockHeader><FileVersion>2_01</FileVersion><TaxRegistrationNumber>599999993</TaxRegistrationNumber><FiscalYear>2026</FiscalYear><EndDate>2026-12-31</EndDate><NoStock>true</NoStock></StockHeader></StockFile>"),
+	}
+	for name, raw := range goodCases {
+		if _, err := inventarios.ReadXML(bytes.NewReader(raw)); err != nil {
+			t.Fatalf("%s: expected valid XML, got %v", name, err)
+		}
+	}
+}

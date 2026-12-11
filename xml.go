@@ -28,8 +28,20 @@ func isAllXMLSpace(b []byte) bool {
 	return true
 }
 
+const maxXMLTagBytes = 64 << 10
+
 func hasForbiddenAttrs(attrs []xml.Attr, allowXSI bool) bool {
+	var seen map[xml.Name]struct{}
+	if len(attrs) > 1 {
+		seen = make(map[xml.Name]struct{}, len(attrs))
+	}
 	for _, a := range attrs {
+		if seen != nil {
+			if _, dup := seen[a.Name]; dup {
+				return true
+			}
+			seen[a.Name] = struct{}{}
+		}
 		if a.Name.Space == "" && a.Name.Local == "xmlns" {
 			if a.Value == "http://www.w3.org/2000/xmlns/" || a.Value == "http://www.w3.org/XML/1998/namespace" {
 				return true
@@ -58,6 +70,56 @@ func hasForbiddenAttrs(attrs []xml.Attr, allowXSI bool) bool {
 	return false
 }
 
+func isXMLNCNameStart(r rune) bool {
+	if r < 0x80 {
+		return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_'
+	}
+	return (r >= 0xC0 && r <= 0xD6) || (r >= 0xD8 && r <= 0xF6) ||
+		(r >= 0xF8 && r <= 0x2FF) || (r >= 0x370 && r <= 0x37D) ||
+		(r >= 0x37F && r <= 0x1FFF) || (r >= 0x200C && r <= 0x200D) ||
+		(r >= 0x2070 && r <= 0x218F) || (r >= 0x2C00 && r <= 0x2FEF) ||
+		(r >= 0x3001 && r <= 0xD7FF) || (r >= 0xF900 && r <= 0xFDCF) ||
+		(r >= 0xFDF0 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0xEFFFF)
+}
+
+func isXMLNCNameChar(r rune) bool {
+	if isXMLNCNameStart(r) {
+		return true
+	}
+	if r < 0x80 {
+		return (r >= '0' && r <= '9') || r == '-' || r == '.'
+	}
+	return r == 0xB7 || (r >= 0x0300 && r <= 0x036F) || (r >= 0x203F && r <= 0x2040)
+}
+
+func validateRawPI(pi []byte, atDocStart bool) error {
+	if err := checkXML10Runes(pi); err != nil {
+		return err
+	}
+	if len(pi) == 0 {
+		return fmt.Errorf("%w: empty processing instruction target", ErrMalformedXML)
+	}
+	r, sz := utf8.DecodeRune(pi)
+	if !isXMLNCNameStart(r) {
+		return fmt.Errorf("%w: invalid processing instruction target", ErrMalformedXML)
+	}
+	k := sz
+	for k < len(pi) {
+		r, sz = utf8.DecodeRune(pi[k:])
+		if !isXMLNCNameChar(r) {
+			break
+		}
+		k += sz
+	}
+	if k < len(pi) && !isXMLSpaceByte(pi[k]) {
+		return fmt.Errorf("%w: missing whitespace after processing instruction target", ErrMalformedXML)
+	}
+	if !atDocStart && bytes.EqualFold(pi[:k], []byte("xml")) {
+		return fmt.Errorf("%w: XML declaration is only allowed at the start of the document", ErrMalformedXML)
+	}
+	return nil
+}
+
 func checkXML10Runes(chunk []byte) error {
 	for i := 0; i < len(chunk); {
 		c := chunk[i]
@@ -84,7 +146,7 @@ func parseXML10CharRef(b []byte, i int) (int, error) {
 	n := len(b)
 	j := i + 2
 	base := 10
-	if j < n && (b[j] == 'x' || b[j] == 'X') {
+	if j < n && b[j] == 'x' {
 		base = 16
 		j++
 	}
@@ -120,11 +182,12 @@ func parseXML10CharRef(b []byte, i int) (int, error) {
 
 // checkXML10Raw enforces XML 1.0 well-formedness rules that Go's encoding/xml relaxes
 // in a single O(N) pass: (1) no raw invalid XML 1.0 runes anywhere (including inside
-// comments and CDATA sections), (2) no numeric character references to surrogates
-// (&#xD800;..&#xDFFF;) or forbidden XML 1.0 code points (&#0;, &#xFFFE;, &#xFFFF;) which
-// Go's decoder would silently convert to U+FFFD, and (3) no oversized start tags (> 64 KiB).
+// comments, CDATA sections, and processing instructions), (2) no numeric character
+// references to surrogates (&#xD800;..&#xDFFF;) or forbidden XML 1.0 code points
+// (&#0;, &#xFFFE;, &#xFFFF;) which Go's decoder would silently convert to U+FFFD,
+// (3) strict PI target/whitespace, no <! directives, mandatory inter-attribute
+// whitespace, and (4) no oversized start tags (> 64 KiB).
 func checkXML10Raw(b []byte) error {
-	const maxTagBytes = 64 << 10
 	n := len(b)
 	inTag := false
 	tagStart := 0
@@ -132,7 +195,7 @@ func checkXML10Raw(b []byte) error {
 
 	for i := 0; i < n; {
 		if inTag {
-			if i-tagStart > maxTagBytes {
+			if i-tagStart > maxXMLTagBytes {
 				return fmt.Errorf("%w: XML tag exceeds maximum length", ErrMalformedXML)
 			}
 			c := b[i]
@@ -140,16 +203,25 @@ func checkXML10Raw(b []byte) error {
 				if quote != 0 {
 					if c == quote {
 						quote = 0
+						if i+1 < n {
+							next := b[i+1]
+							if next != '>' && next != '/' && !isXMLSpaceByte(next) {
+								return fmt.Errorf("%w: missing whitespace between XML attributes", ErrMalformedXML)
+							}
+						}
 						i++
 						continue
 					}
-					if c == '&' && i+3 < n && b[i+1] == '#' {
+					if c == '<' {
+						return fmt.Errorf("%w: unexpected '<' inside XML attribute value", ErrMalformedXML)
+					}
+					if c == '&' && i+2 < n && b[i+1] == '#' {
 						next, err := parseXML10CharRef(b, i)
 						if err != nil {
 							return err
 						}
 						i = next
-						if i-tagStart > maxTagBytes {
+						if i-tagStart > maxXMLTagBytes {
 							return fmt.Errorf("%w: XML tag exceeds maximum length", ErrMalformedXML)
 						}
 						continue
@@ -192,7 +264,7 @@ func checkXML10Raw(b []byte) error {
 
 		c := b[i]
 		if c < 0x80 {
-			if c == '&' && i+3 < n && b[i+1] == '#' {
+			if c == '&' && i+2 < n && b[i+1] == '#' {
 				next, err := parseXML10CharRef(b, i)
 				if err != nil {
 					return err
@@ -201,6 +273,17 @@ func checkXML10Raw(b []byte) error {
 				continue
 			}
 			if c == '<' {
+				if i+2 <= n && b[i+1] == '?' {
+					end := bytes.Index(b[i+2:], []byte("?>"))
+					if end < 0 {
+						return fmt.Errorf("%w: unterminated processing instruction", ErrMalformedXML)
+					}
+					if err := validateRawPI(b[i+2:i+2+end], i == 0); err != nil {
+						return err
+					}
+					i += 2 + end + 2
+					continue
+				}
 				if i+4 <= n && bytes.Equal(b[i:i+4], []byte("<!--")) {
 					end := bytes.Index(b[i+4:], []byte("-->"))
 					if end < 0 {
@@ -226,6 +309,9 @@ func checkXML10Raw(b []byte) error {
 					}
 					i += 9 + end + 3
 					continue
+				}
+				if i+2 <= n && b[i+1] == '!' {
+					return fmt.Errorf("%w: XML directives and DTD declarations are forbidden", ErrMalformedXML)
 				}
 				inTag = true
 				tagStart = i
@@ -310,11 +396,7 @@ func ReadXMLMax(r io.Reader, maxBytes int64) (*StockFile, error) {
 			}
 			seenProlog = true
 		case xml.Directive:
-			upper := strings.ToUpper(string(t))
-			if strings.Contains(upper, "DOCTYPE") || strings.Contains(upper, "ENTITY") {
-				return nil, fmt.Errorf("%w: DOCTYPE and ENTITY declarations are forbidden", ErrMalformedXML)
-			}
-			seenProlog = true
+			return nil, fmt.Errorf("%w: XML directives and DTD declarations are forbidden", ErrMalformedXML)
 		case xml.StartElement:
 			root = t
 			goto parsedRoot
@@ -682,6 +764,26 @@ func isXMLSpaceByte(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+func isValidXMLEncName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !(c >= '0' && c <= '9') && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // parseXMLDecl strictly validates an XML 1.0 XMLDecl at byte 0:
 //
 //	XMLDecl ::= '<?xml' VersionInfo EncodingDecl? SDDecl? S? '?>'
@@ -694,7 +796,7 @@ func parseXMLDecl(raw []byte) (encoding string, valStart, valEnd int, hasDecl bo
 	if !bytes.HasPrefix(raw, []byte("<?xml")) {
 		return "", 0, 0, true, fmt.Errorf("%w: XML declaration must begin with lowercase \"<?xml\"", ErrMalformedXML)
 	}
-	limit := min(len(raw), 512)
+	limit := min(len(raw), maxXMLTagBytes)
 	end := bytes.Index(raw[:limit], []byte("?>"))
 	if end < 0 {
 		return "", 0, 0, true, fmt.Errorf("%w: unterminated XML declaration", ErrMalformedXML)
@@ -752,8 +854,8 @@ func parseXMLDecl(raw []byte) (encoding string, valStart, valEnd int, hasDecl bo
 		if err != nil {
 			return "", 0, 0, true, err
 		}
-		if enc == "" {
-			return "", 0, 0, true, fmt.Errorf("%w: empty encoding in XML declaration", ErrMalformedXML)
+		if !isValidXMLEncName(enc) {
+			return "", 0, 0, true, fmt.Errorf("%w: invalid XML encoding name", ErrMalformedXML)
 		}
 		encoding, valStart, valEnd = enc, vs, ve
 		ws = skipWS()
@@ -777,6 +879,7 @@ func parseXMLDecl(raw []byte) (encoding string, valStart, valEnd int, hasDecl bo
 // decodeXMLCharset validates or transcodes XML bytes declared as UTF-8, Windows-1252,
 // ISO-8859-1, or ISO-8859-15 into strict UTF-8 and normalizes the XML declaration.
 func decodeXMLCharset(raw []byte) ([]byte, error) {
+	hasUTF8BOM := bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	// XML 1.0: <?xml ...?> declaration is ONLY allowed at byte 0 (after optional BOM), never after whitespace.
 	if len(raw) > 0 && !hasXMLDeclPrefix(raw) {
@@ -789,7 +892,10 @@ func decodeXMLCharset(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	norm := strings.ToLower(strings.TrimSpace(enc))
+	norm := strings.ToLower(enc)
+	if hasUTF8BOM && norm != "" && norm != "utf-8" && norm != "utf8" {
+		return nil, fmt.Errorf("%w: UTF-8 BOM conflicts with declared XML encoding", ErrMalformedXML)
+	}
 	switch norm {
 	case "", "utf-8":
 		if !utf8.Valid(raw) {
